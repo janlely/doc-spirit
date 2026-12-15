@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doc Spirit</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<div id="gate" class="gate hidden">
+  <form id="gateForm" class="gate-card" data-mode="unlock" autocomplete="off">
+    <h1 id="gateTitle">解锁 Doc Spirit</h1>
+    <p id="gateHint">输入主密码以解锁文档库。</p>
+    <input id="password" type="password" placeholder="主密码" autocomplete="current-password">
+    <input id="password2" class="hidden" type="password" placeholder="再次输入密码" autocomplete="new-password">
+    <button id="gateBtn" type="submit">解锁</button>
+    <div id="gateError" class="gate-error"></div>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <div class="brand">Doc Spirit <small>ALPHA</small></div>
+    <div class="search">
+      <input id="searchInput" type="search" placeholder="搜索文件名（支持中文、错字模糊匹配）" autocomplete="off">
+      <kbd>⌘K</kbd>
+    </div>
+    <div class="top-actions">
+      <div class="watch-wrap">
+        <button id="watchBtn" class="ghost watch-btn" type="button" title="查看监控目录" aria-haspopup="true" aria-expanded="false">
+          <span class="monitor-dot"></span>
+          <span id="watchLabel">监控</span>
+        </button>
+        <div id="watchMenu" class="watch-menu hidden">
+          <div class="watch-menu-head">
+            <span>监控目录</span>
+            <small class="side-note">后台配置</small>
+          </div>
+          <div id="watchList" class="watch-list"></div>
+          <div class="watch-menu-foot">
+            <span id="buildInfo" class="watch-build"></span>
+            <button id="watchScanBtn" class="ghost watch-scan" type="button">立即扫描</button>
+          </div>
+        </div>
+      </div>
+      <button id="tasksBtn" class="ghost task-hint" type="button" title="查看待导入任务">
+        <span class="task-label">待导入<span class="task-suffix">任务</span></span> <span id="taskBadge" class="badge zero">0</span>
+      </button>
+      <button id="lockBtn" class="ghost" type="button">锁定</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <main class="content">
+      <div id="breadcrumb" class="breadcrumb"></div>
+      <div id="toolbar" class="toolbar"></div>
+      <div id="list" class="list"></div>
+    </main>
+  </div>
+</div>
+
+<div id="preview" class="preview hidden">
+  <div class="preview-card">
+    <header class="preview-head">
+      <div id="previewTitle" class="preview-title"></div>
+      <div class="preview-actions">
+        <button id="previewOpen" class="ghost" type="button">用系统程序打开</button>
+        <button id="previewClose" class="ghost" type="button">关闭</button>
+      </div>
+    </header>
+    <div id="previewBody" class="preview-body"></div>
+  </div>
+</div>
+
+<div id="modal" class="modal hidden">
+  <div id="modalCard" class="modal-card">
+    <header class="modal-head">
+      <h2 id="modalTitle"></h2>
+      <button id="modalClose" class="icon-btn" type="button" aria-label="关闭">×</button>
+    </header>
+    <div id="modalBody" class="modal-body"></div>
+    <footer id="modalFoot" class="modal-foot"></footer>
+  </div>
+</div>
+
+<div id="picker" class="modal hidden picker-modal">
+  <div class="modal-card picker-card">
+    <header class="modal-head">
+      <h2 id="pickerTitle">选择目标层级</h2>
+      <button id="pickerClose" class="icon-btn" type="button" aria-label="关闭">×</button>
+    </header>
+    <div class="picker-current">当前选择：<span id="pickerCurrent">全部文档</span></div>
+    <div id="pickerNewRow" class="picker-create hidden">
+      <span id="pickerNewHint" class="picker-create-label"></span>
+      <input id="pickerNewName" type="text" placeholder="文件夹名称" autocomplete="off">
+      <button id="pickerNewOk" class="primary" type="button">创建</button>
+      <button id="pickerNewCancel" class="ghost" type="button">取消</button>
+      <div id="pickerNewError" class="picker-create-error"></div>
+    </div>
+    <div id="pickerTree" class="picker-tree"></div>
+    <footer class="modal-foot">
+      <button id="pickerNewBtn" class="ghost picker-new-btn" type="button">＋ 新建文件夹</button>
+      <button id="pickerCancel" class="ghost" type="button">取消</button>
+      <button id="pickerOk" class="primary" type="button">选择此层级</button>
+    </footer>
+  </div>
+</div>
+
+<div id="contextMenu" class="context-menu hidden"></div>
+<div id="toast" class="toast"></div>
+
+<script src="/app.js" defer></script>
+</body>
+</html>

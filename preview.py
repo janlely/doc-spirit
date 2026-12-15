@@ -1,0 +1,490 @@
+# -*- coding: utf-8 -*-
+"""docx / xlsx 页面内预览：仅用标准库把 Office Open XML 转成安全 HTML。
+
+docx 提取正文段落、粗斜体、换行、简单表格和标题层级，图片标记为占位；
+xlsx 读取共享字符串、工作表、基础数字/日期格式并渲染为表格。
+所有文本均经过 HTML 转义，不执行文档中的任何内容。
+"""
+
+import datetime
+import io
+import posixpath
+import re
+import zipfile
+import xml.etree.ElementTree as ET
+from html import escape
+
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+PKG_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+MAX_DOCUMENT_XML = 30 * 1024 * 1024
+MAX_PARAGRAPHS = 5000
+MAX_XLSX_SHEET_XML = 30 * 1024 * 1024
+MAX_XLSX_ROWS = 200
+MAX_XLSX_COLS = 50
+MAX_XLSX_SHEETS = 8
+HEADING_RE = re.compile(r"^[一二三四五六七八九十百]+、")
+SUBHEADING_RE = re.compile(r"^[（(][一二三四五六七八九十]+[）)]")
+BUILTIN_DATE_FORMATS = {
+    14: "date", 15: "date", 16: "date", 17: "date", 22: "datetime",
+    27: "date", 28: "date", 29: "date", 30: "date", 31: "date",
+    32: "date", 33: "date", 34: "date", 35: "date", 36: "date",
+    50: "date", 51: "date", 52: "date", 53: "date", 54: "date",
+    55: "date", 56: "date", 57: "date", 58: "date",
+}
+BUILTIN_TIME_FORMATS = {
+    18: "time", 19: "time", 20: "time", 21: "time",
+    45: "time", 46: "time", 47: "time",
+}
+
+
+class PreviewError(Exception):
+    pass
+
+
+def render_docx(data):
+    """把 docx 字节流渲染为 HTML 片段。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            info = archive.getinfo("word/document.xml")
+            if info.file_size > MAX_DOCUMENT_XML:
+                raise PreviewError("文档体积过大，暂不支持页面内预览")
+            document_xml = archive.read("word/document.xml")
+            styles_xml = _read_optional(archive, "word/styles.xml")
+    except (zipfile.BadZipFile, KeyError, OSError):
+        raise PreviewError("不是有效的 docx 文件")
+
+    try:
+        root = ET.fromstring(document_xml)
+    except ET.ParseError:
+        raise PreviewError("docx 内容解析失败")
+    body = root.find(W + "body")
+    if body is None:
+        raise PreviewError("docx 内容为空")
+
+    styles = _style_names(styles_xml)
+    parts = []
+    count = 0
+    has_content = False
+    for child in body:
+        if child.tag == W + "p":
+            count += 1
+            if count > MAX_PARAGRAPHS:
+                parts.append('<p class="docx-note">（内容过长，预览已截断）</p>')
+                break
+            html = _paragraph(child, styles, allow_title=not has_content)
+            if html:
+                has_content = True
+                parts.append(html)
+        elif child.tag == W + "tbl":
+            parts.append(_table(child, styles))
+
+    html = "".join(parts)
+    return html or '<p class="docx-note">（空文档）</p>'
+
+
+def _read_optional(archive, name):
+    try:
+        return archive.read(name)
+    except KeyError:
+        return None
+
+
+def _style_names(blob):
+    if not blob:
+        return {}
+    try:
+        root = ET.fromstring(blob)
+    except ET.ParseError:
+        return {}
+    names = {}
+    for style in root.iter(W + "style"):
+        style_id = style.get(W + "styleId")
+        name = style.find(W + "name")
+        if style_id and name is not None:
+            names[style_id] = name.get(W + "val") or ""
+    return names
+
+
+def _paragraph(paragraph, styles, allow_title=False):
+    plain = _plain_text(paragraph).strip()
+    if not plain:
+        return ""
+
+    tag = _heading_tag(paragraph, styles)
+    if tag == "p":
+        if allow_title and len(plain) <= 80 and not HEADING_RE.match(plain) and not SUBHEADING_RE.match(plain):
+            tag = "h1"
+        elif HEADING_RE.match(plain):
+            tag = "h2"
+        elif SUBHEADING_RE.match(plain):
+            tag = "h3"
+
+    prefix = ""
+    if tag == "p" and paragraph.find(W + "pPr/" + W + "numPr") is not None:
+        prefix = "• "
+
+    return "<%s>%s%s</%s>" % (tag, prefix, _runs_html(paragraph), tag)
+
+
+def _heading_tag(paragraph, styles):
+    style = paragraph.find(W + "pPr/" + W + "pStyle")
+    if style is not None:
+        name = styles.get(style.get(W + "val"), "").lower()
+        level = _heading_level(name)
+        if level:
+            return {1: "h2", 2: "h3", 3: "h4"}[level]
+        if name in ("title", "标题"):
+            return "h2"
+
+    outline = paragraph.find(W + "pPr/" + W + "outlineLvl")
+    if outline is not None:
+        try:
+            level = int(outline.get(W + "val")) + 1
+        except (TypeError, ValueError):
+            level = 0
+        if level in (1, 2, 3):
+            return {1: "h2", 2: "h3", 3: "h4"}[level]
+    return "p"
+
+
+def _heading_level(name):
+    for token, level in (
+        ("heading 1", 1),
+        ("heading 2", 2),
+        ("heading 3", 3),
+        ("标题 1", 1),
+        ("标题 2", 2),
+        ("标题 3", 3),
+    ):
+        if token in name:
+            return level
+    return 1 if name == "title" else 0
+
+
+def _plain_text(paragraph):
+    pieces = []
+    for node in paragraph.iter():
+        if node.tag == W + "t":
+            pieces.append(node.text or "")
+        elif node.tag == W + "tab":
+            pieces.append("\t")
+        elif node.tag == W + "br":
+            pieces.append("\n")
+    return "".join(pieces)
+
+
+def _runs_html(paragraph):
+    output = []
+    for run in paragraph.iter(W + "r"):
+        chunks = []
+        for node in run:
+            if node.tag == W + "t":
+                chunks.append(escape(node.text or ""))
+            elif node.tag == W + "tab":
+                chunks.append("&#9;")
+            elif node.tag == W + "br":
+                chunks.append("<br>")
+            elif node.tag == W + "drawing":
+                chunks.append('<span class="docx-image">[图片]</span>')
+        if not chunks:
+            continue
+        inner = "".join(chunks)
+        props = run.find(W + "rPr")
+        if _flag(props, "b"):
+            inner = "<strong>%s</strong>" % inner
+        if _flag(props, "i"):
+            inner = "<em>%s</em>" % inner
+        output.append(inner)
+    return "".join(output)
+
+
+def _flag(parent, tag):
+    if parent is None:
+        return False
+    node = parent.find(W + tag)
+    if node is None:
+        return False
+    return node.get(W + "val") not in ("0", "false", "off")
+
+
+def _table(table, styles):
+    rows = []
+    for row in table.findall(W + "tr"):
+        cells = []
+        for cell in row.findall(W + "tc"):
+            content = "".join(_paragraph(p, styles) for p in cell.findall(W + "p"))
+            cells.append("<td>%s</td>" % (content or "<p></p>"))
+        rows.append("<tr>%s</tr>" % "".join(cells))
+    return '<div class="docx-table-wrap"><table>%s</table></div>' % "".join(rows)
+
+
+# ---------------------------------------------------------------- xlsx 预览
+
+
+def render_xlsx(data):
+    """把 xlsx 字节流渲染为按工作表拆分的 HTML 表格。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            workbook = _read_xlsx_part(archive, "xl/workbook.xml", required=True)
+            relationships = _xlsx_relationships(archive)
+            shared = _xlsx_shared_strings(archive)
+            styles = _xlsx_styles(archive)
+            sheet_entries = _xlsx_sheet_entries(archive, workbook, relationships, shared, styles)
+    except PreviewError:
+        raise
+    except (zipfile.BadZipFile, KeyError, OSError):
+        raise PreviewError("不是有效的 xlsx 文件")
+    except ET.ParseError:
+        raise PreviewError("xlsx 内容解析失败")
+    if not sheet_entries["sheets"]:
+        raise PreviewError("xlsx 中没有可预览的工作表")
+    return sheet_entries
+
+
+def _read_xlsx_part(archive, name, required=False):
+    try:
+        info = archive.getinfo(name)
+    except KeyError:
+        if required:
+            raise
+        return None
+    if info.file_size > MAX_XLSX_SHEET_XML:
+        raise PreviewError("文件体积过大，暂不支持页面内预览")
+    return archive.read(name)
+
+
+def _xlsx_relationships(archive):
+    blob = _read_xlsx_part(archive, "xl/_rels/workbook.xml.rels")
+    if blob is None:
+        return {}
+    root = ET.fromstring(blob)
+    result = {}
+    for rel in root.findall(PKG_REL + "Relationship"):
+        rel_id = rel.get("Id")
+        target = rel.get("Target") or ""
+        if not rel_id or not target:
+            continue
+        target = target.replace("\\", "/")
+        if target.startswith("/"):
+            target = target.lstrip("/")
+        else:
+            target = posixpath.normpath(posixpath.join("xl", target))
+        result[rel_id] = target
+    return result
+
+
+def _xlsx_shared_strings(archive):
+    blob = _read_xlsx_part(archive, "xl/sharedStrings.xml")
+    if blob is None:
+        return []
+    root = ET.fromstring(blob)
+    result = []
+    for item in root.findall(S + "si"):
+        result.append("".join(node.text or "" for node in item.iter(S + "t")))
+    return result
+
+
+def _xlsx_styles(archive):
+    blob = _read_xlsx_part(archive, "xl/styles.xml")
+    if blob is None:
+        return []
+    root = ET.fromstring(blob)
+    custom = {}
+    num_fmts = root.find(S + "numFmts")
+    if num_fmts is not None:
+        for fmt in num_fmts.findall(S + "numFmt"):
+            try:
+                fmt_id = int(fmt.get("numFmtId") or 0)
+            except ValueError:
+                continue
+            custom[fmt_id] = fmt.get("formatCode") or ""
+    result = []
+    cell_xfs = root.find(S + "cellXfs")
+    if cell_xfs is not None:
+        for xf in cell_xfs.findall(S + "xf"):
+            try:
+                fmt_id = int(xf.get("numFmtId") or 0)
+            except ValueError:
+                fmt_id = 0
+            result.append(_xlsx_date_kind(fmt_id, custom.get(fmt_id)))
+    return result
+
+
+def _xlsx_date_kind(fmt_id, custom_format):
+    if custom_format:
+        code = custom_format.lower()
+        code = re.sub(r'"[^"]*"', "", code)
+        code = re.sub(r"\\.", "", code)
+        code = re.sub(r"\[[^\]]*\]", "", code)
+        has_date = bool(re.search(r"[yd]", code))
+        has_time = bool(re.search(r"[hs]", code))
+        if has_date and has_time:
+            return "datetime"
+        if has_date:
+            return "date"
+        if has_time:
+            return "time"
+    if fmt_id in BUILTIN_DATE_FORMATS:
+        return BUILTIN_DATE_FORMATS[fmt_id]
+    if fmt_id in BUILTIN_TIME_FORMATS:
+        return BUILTIN_TIME_FORMATS[fmt_id]
+    return None
+
+
+def _xlsx_sheet_entries(archive, workbook, relationships, shared, styles):
+    root = ET.fromstring(workbook)
+    sheets = root.find(S + "sheets")
+    if sheets is None:
+        return {"sheets": [], "truncated_sheets": 0}
+    sheet_nodes = sheets.findall(S + "sheet")
+    visible = [sheet for sheet in sheet_nodes if (sheet.get("state") or "").lower() != "hidden"]
+    if not visible:
+        visible = sheet_nodes
+    result = []
+    for index, sheet in enumerate(visible[:MAX_XLSX_SHEETS]):
+        name = sheet.get("name") or ("Sheet%d" % (index + 1))
+        rel_id = sheet.get(R + "id")
+        target = relationships.get(rel_id)
+        if not target or target not in archive.namelist():
+            continue
+        info = archive.getinfo(target)
+        if info.file_size > MAX_XLSX_SHEET_XML:
+            result.append({
+                "name": name,
+                "html": '<div class="xlsx-note">工作表内容过大，暂不支持预览。</div>',
+                "truncated": True,
+            })
+            continue
+        sheet_root = ET.fromstring(archive.read(target))
+        html, truncated = _render_xlsx_sheet(sheet_root, shared, styles)
+        result.append({"name": name, "html": html, "truncated": truncated})
+    return {
+        "sheets": result,
+        "truncated_sheets": max(0, len(visible) - MAX_XLSX_SHEETS),
+    }
+
+
+def _render_xlsx_sheet(root, shared, styles):
+    sheet_data = root.find(S + "sheetData")
+    if sheet_data is None:
+        return '<div class="xlsx-note">（空工作表）</div>', False
+    rows = []
+    max_col = -1
+    truncated = False
+    for row in sheet_data.findall(S + "row"):
+        if len(rows) >= MAX_XLSX_ROWS:
+            truncated = True
+            break
+        row_number = row.get("r") or str(len(rows) + 1)
+        cells = {}
+        sequence = 0
+        for cell in row.findall(S + "c"):
+            ref = cell.get("r") or ""
+            index = _xlsx_col_index(ref)
+            if index is None:
+                index = sequence
+            sequence = index + 1
+            if index >= MAX_XLSX_COLS:
+                truncated = True
+                continue
+            text = _xlsx_cell_text(cell, shared, styles)
+            if text:
+                cells[index] = text
+            max_col = max(max_col, index)
+        rows.append((row_number, cells))
+    if not rows:
+        return '<div class="xlsx-note">（空工作表）</div>', False
+    width = max(1, min(max_col + 1, MAX_XLSX_COLS))
+    parts = ['<div class="xlsx-table-wrap"><table class="xlsx-table"><thead><tr>'
+             '<th class="xlsx-corner"></th>']
+    for column in range(width):
+        parts.append("<th>%s</th>" % _xlsx_col_name(column))
+    parts.append("</tr></thead><tbody>")
+    for row_number, cells in rows:
+        parts.append('<tr><th class="xlsx-rownum">%s</th>' % escape(str(row_number)))
+        for column in range(width):
+            parts.append("<td>%s</td>" % escape(cells.get(column, "")))
+        parts.append("</tr>")
+    parts.append("</tbody></table></div>")
+    if truncated:
+        parts.append(
+            '<div class="xlsx-note">内容过长，仅显示前 %d 行、前 %d 列。</div>'
+            % (MAX_XLSX_ROWS, MAX_XLSX_COLS)
+        )
+    return "".join(parts), truncated
+
+
+def _xlsx_cell_text(cell, shared, styles):
+    cell_type = cell.get("t") or "n"
+    if cell_type == "inlineStr":
+        value = cell.find(S + "is")
+        return "".join(node.text or "" for node in value.iter(S + "t")) if value is not None else ""
+    value_node = cell.find(S + "v")
+    raw = value_node.text if value_node is not None and value_node.text is not None else ""
+    if cell_type == "s":
+        try:
+            return shared[int(raw)]
+        except (ValueError, IndexError):
+            return ""
+    if cell_type == "b":
+        return "TRUE" if raw == "1" else "FALSE"
+    if cell_type in ("str", "e", "d"):
+        return raw
+    if not raw:
+        return ""
+    try:
+        number = float(raw)
+    except ValueError:
+        return raw
+    try:
+        style_index = int(cell.get("s") or 0)
+        date_kind = styles[style_index] if 0 <= style_index < len(styles) else None
+    except ValueError:
+        date_kind = None
+    if date_kind:
+        return _format_excel_date(number, date_kind)
+    if re.match(r"^[+-]?\d+$", raw.strip()):
+        return raw.strip().lstrip("+")
+    return format(number, ".12g")
+
+
+def _xlsx_col_index(ref):
+    letters = ""
+    for char in ref or "":
+        if char.isalpha():
+            letters += char.upper()
+        else:
+            break
+    if not letters:
+        return None
+    index = 0
+    for char in letters:
+        index = index * 26 + (ord(char) - 64)
+    return index - 1
+
+
+def _xlsx_col_name(index):
+    name = ""
+    value = index + 1
+    while value:
+        value, remainder = divmod(value - 1, 26)
+        name = chr(65 + remainder) + name
+    return name
+
+
+def _format_excel_date(value, kind):
+    if value < 0 or value > 2958466:
+        return format(value, ".12g")
+    base = datetime.datetime(1899, 12, 30)
+    days = int(value)
+    fraction = max(0.0, value - days)
+    seconds = int(round(fraction * 86400))
+    if kind == "time" or (0 <= value < 1 and kind != "date"):
+        seconds %= 86400
+        return "%02d:%02d:%02d" % (seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+    stamp = base + datetime.timedelta(days=days, seconds=seconds)
+    if kind == "date":
+        return stamp.strftime("%Y-%m-%d")
+    return stamp.strftime("%Y-%m-%d %H:%M:%S")

@@ -1,0 +1,1301 @@
+# -*- coding: utf-8 -*-
+"""数据层：SQLite 表结构、层级/文档管理、加密保险库、监控目录与待导入任务。"""
+
+import os
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS nodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id INTEGER,
+    name TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id);
+
+CREATE TABLE IF NOT EXISTS docs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER,
+    name TEXT NOT NULL,
+    ext TEXT,
+    size INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    vault_name TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_docs_node ON docs(node_id);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS watch_dirs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    recursive INTEGER NOT NULL DEFAULT 1,
+    include_existing INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at REAL NOT NULL,
+    last_scan_at REAL,
+    last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS watch_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    watch_id INTEGER NOT NULL REFERENCES watch_dirs(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    state TEXT NOT NULL,
+    node_id INTEGER,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    imported_doc_id INTEGER,
+    import_name TEXT,
+    UNIQUE(watch_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_watch_files_watch ON watch_files(watch_id);
+CREATE INDEX IF NOT EXISTS idx_watch_files_state ON watch_files(state);
+"""
+
+ACTIVE_TASK_STATES = ("pending", "failed", "changed", "missing", "importing")
+TASK_STATE_LABELS = {
+    "pending": "待处理",
+    "failed": "失败",
+    "changed": "文件已变化",
+    "missing": "源文件缺失",
+    "importing": "导入中",
+    "imported": "已导入",
+    "ignored": "已忽略",
+    "baseline": "基线文件",
+}
+WATCH_SKIP_NAMES = {
+    ".ds_store",
+    "thumbs.db",
+    "desktop.ini",
+    "$recycle.bin",
+    "system volume information",
+    "__macosx",
+}
+WATCH_SKIP_DIR_NAMES = {"node_modules", "__pycache__", "lost+found", "trash"}
+TEMP_FILE_SUFFIXES = (
+    ".tmp",
+    ".temp",
+    ".bak",
+    ".swp",
+    ".swo",
+    ".lock",
+    ".crdownload",
+    ".part",
+    ".partial",
+    ".download",
+)
+DEFAULT_DOCUMENT_EXTENSIONS = (
+    ".doc", ".docx", ".docm", ".dot", ".dotx", ".dotm",
+    ".xls", ".xlsx", ".xlsm", ".xlsb", ".xlt", ".xltx", ".xltm", ".csv",
+    ".ppt", ".pptx", ".pptm", ".pps", ".ppsx", ".ppsm",
+    ".pot", ".potx", ".potm",
+    ".pdf", ".ofd",
+    ".txt", ".md", ".markdown", ".rtf",
+    ".odt", ".ods", ".odp",
+    ".wps", ".wpt", ".et", ".ett", ".dps", ".dpt",
+    ".epub", ".mht", ".mhtml", ".htm", ".html",
+    ".vsd", ".vsdx",
+)
+
+
+def normalize_document_extensions(values):
+    if isinstance(values, str):
+        values = [values]
+    result = []
+    for value in values or []:
+        ext = str(value).strip().lower()
+        if not ext:
+            continue
+        if not ext.startswith("."):
+            ext = "." + ext
+        if ext not in result:
+            result.append(ext)
+    return tuple(result) if result else DEFAULT_DOCUMENT_EXTENSIONS
+
+
+def is_document_name(name, extensions):
+    ext = os.path.splitext(name or "")[1].lower()
+    return bool(ext) and ext in extensions
+
+
+def is_ignored_upload_segment(name):
+    """目录上传中应跳过的隐藏/临时/无关目录或文件名。"""
+    name = (name or "").strip()
+    lower = name.lower()
+    if not name:
+        return True
+    if name.startswith(".") or name.startswith("~$"):
+        return True
+    if lower in WATCH_SKIP_NAMES or lower in WATCH_SKIP_DIR_NAMES:
+        return True
+    return lower.endswith(TEMP_FILE_SUFFIXES)
+
+
+def _like_escape(text):
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _chunks(items, size=400):
+    items = list(items)
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+class Store:
+    def __init__(self, data_dir, search_mode="auto", document_extensions=None, trash_dir=None):
+        self.data_dir = os.path.abspath(data_dir)
+        self.document_extensions = normalize_document_extensions(document_extensions)
+        self._document_extension_set = frozenset(self.document_extensions)
+        self.trash_dir = os.path.abspath(
+            trash_dir or os.path.join(os.path.dirname(self.data_dir), "trash")
+        )
+        self._trash_lock = threading.Lock()
+        self.vault = os.path.join(self.data_dir, "vault")
+        os.makedirs(self.vault, exist_ok=True)
+        self._chmod(self.data_dir, 0o700)
+        self._chmod(self.vault, 0o700)
+        self.db_path = os.path.join(self.data_dir, "doc_spirit.db")
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.lock = threading.RLock()
+        self.fts_mode = "none"
+        with self.lock, self.conn:
+            self.conn.executescript(SCHEMA)
+            self._migrate_locked()
+            self._init_fts_locked(search_mode)
+            self.conn.execute(
+                "UPDATE watch_files SET state='failed', error=? WHERE state='importing'",
+                ("服务重启，导入中断，请重试",),
+            )
+        self._chmod(self.db_path, 0o600)
+        self._cleanup_partial_vault()
+
+    def _migrate_locked(self):
+        """为旧数据库补充新增字段。"""
+        columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(watch_files)").fetchall()
+        }
+        if "import_name" not in columns:
+            self.conn.execute("ALTER TABLE watch_files ADD COLUMN import_name TEXT")
+
+    @staticmethod
+    def _chmod(path, mode):
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+    def close(self):
+        with self.lock:
+            self.conn.close()
+
+    def _cleanup_partial_vault(self):
+        try:
+            for name in os.listdir(self.vault):
+                if name.endswith(".tmp"):
+                    try:
+                        os.remove(os.path.join(self.vault, name))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ meta
+    def get_meta(self, key):
+        with self.lock:
+            row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else None
+
+    def set_meta(self, key, value):
+        with self.lock, self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, value)
+            )
+
+    def doc_count(self):
+        with self.lock:
+            return self.conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+
+    # ------------------------------------------------------------ 搜索索引
+    def _init_fts_locked(self, search_mode):
+        """检测 FTS5 trigram；不可用时退化为 LIKE 检索（Kylin 的 SQLite 3.32 即如此）。"""
+        if search_mode == "like":
+            self.fts_mode = "none"
+            return
+
+        existing = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='docs_fts'"
+        ).fetchone()
+        if existing:
+            sql = (existing["sql"] or "").lower()
+            if "trigram" not in sql:
+                self.fts_mode = "none"
+                return
+            try:
+                self.conn.execute("SELECT rowid FROM docs_fts LIMIT 0")
+                indexed = self.conn.execute("SELECT COUNT(*) FROM docs_fts").fetchone()[0]
+                total = self.conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+            except sqlite3.OperationalError:
+                indexed, total = -1, 0
+            if indexed == total:
+                self.fts_mode = "trigram"
+                return
+            try:
+                self.conn.execute("DROP TABLE docs_fts")
+            except sqlite3.OperationalError:
+                self.fts_mode = "none"
+                return
+
+        try:
+            self.conn.execute(
+                "CREATE VIRTUAL TABLE docs_fts USING fts5("
+                "name, doc_id UNINDEXED, tokenize='trigram')"
+            )
+        except sqlite3.OperationalError:
+            self.fts_mode = "none"
+            return
+
+        self.fts_mode = "trigram"
+        rows = self.conn.execute("SELECT id, name FROM docs").fetchall()
+        if rows:
+            self.conn.executemany(
+                "INSERT INTO docs_fts(name, doc_id) VALUES(?, ?)",
+                [(row["name"], row["id"]) for row in rows],
+            )
+
+    def _fts_available(self):
+        return self.fts_mode == "trigram"
+
+    def _insert_fts_locked(self, doc_id, name):
+        if self._fts_available():
+            self.conn.execute(
+                "INSERT INTO docs_fts(name, doc_id) VALUES(?, ?)", (name, doc_id)
+            )
+
+    def _delete_fts_locked(self, doc_ids):
+        if not self._fts_available():
+            return
+        for chunk in _chunks(doc_ids):
+            self.conn.executemany(
+                "DELETE FROM docs_fts WHERE doc_id=?", [(doc_id,) for doc_id in chunk]
+            )
+
+    # ------------------------------------------------------------ 名称校验
+    @staticmethod
+    def _clean_node_name(name):
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("名称不能为空")
+        if len(name) > 120:
+            raise ValueError("名称过长")
+        if "/" in name or "\0" in name:
+            raise ValueError("名称不能包含 /")
+        return name
+
+    @staticmethod
+    def _clean_doc_name(name):
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("文件名不能为空")
+        if len(name) > 255:
+            raise ValueError("文件名过长")
+        if "/" in name or "\0" in name:
+            raise ValueError("文件名不能包含 /")
+        return name
+
+    @staticmethod
+    def parse_relative_path(rel_path, name=None):
+        """解析上传/导入的相对路径，返回 (目录名列表, 文件名)。"""
+        raw = (rel_path or "").strip().replace("\\", "/")
+        if raw.startswith("/"):
+            raise ValueError("相对路径不能是绝对路径")
+        parts = raw.split("/") if raw else []
+        if any(part in ("", ".", "..") for part in parts):
+            raise ValueError("相对路径包含非法片段")
+        if len(parts) > 64:
+            raise ValueError("目录层级过深")
+        if parts:
+            file_name = parts[-1]
+            dirs = parts[:-1]
+        else:
+            file_name = name
+            dirs = []
+        if not file_name:
+            raise ValueError("缺少文件名")
+        if name is not None and name != file_name:
+            raise ValueError("文件名与路径不一致")
+        file_name = Store._clean_doc_name(file_name)
+        dirs = [Store._clean_node_name(part) for part in dirs]
+        return dirs, file_name
+
+    # ------------------------------------------------------------ 层级
+    def _add_node_locked(self, parent_id, name):
+        cursor = self.conn.execute(
+            "INSERT INTO nodes(parent_id, name) VALUES(?, ?)", (parent_id, name)
+        )
+        return cursor.lastrowid
+
+    def _siblings_locked(self, parent_id):
+        if parent_id:
+            return self.conn.execute(
+                "SELECT id, name FROM nodes WHERE parent_id=?", (parent_id,)
+            ).fetchall()
+        return self.conn.execute(
+            "SELECT id, name FROM nodes WHERE parent_id IS NULL"
+        ).fetchall()
+
+    def _find_sibling_locked(self, parent_id, name, exclude_id=None):
+        target = name.casefold()
+        for row in self._siblings_locked(parent_id):
+            if exclude_id and row["id"] == exclude_id:
+                continue
+            if row["name"].casefold() == target:
+                return row
+        return None
+
+    def _ensure_child_node_locked(self, parent_id, name):
+        name = self._clean_node_name(name)
+        existing = self._find_sibling_locked(parent_id, name)
+        if existing:
+            return existing["id"]
+        return self._add_node_locked(parent_id, name)
+
+    def get_node(self, node_id):
+        if not node_id:
+            return None
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT id, parent_id, name FROM nodes WHERE id=?", (node_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def node_info(self, node_id):
+        if not node_id:
+            return {"id": 0, "parent_id": None, "name": "全部文档", "path": []}
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT id, parent_id, name FROM nodes WHERE id=?", (node_id,)
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": row["id"],
+                "parent_id": row["parent_id"],
+                "name": row["name"],
+                "path": self._node_path_locked(node_id),
+            }
+
+    def _descendant_ids_locked(self, node_id):
+        result = [node_id]
+        queue = [node_id]
+        while queue:
+            current = queue.pop()
+            rows = self.conn.execute(
+                "SELECT id FROM nodes WHERE parent_id=?", (current,)
+            ).fetchall()
+            for row in rows:
+                result.append(row["id"])
+                queue.append(row["id"])
+        return result
+
+    def _is_descendant_locked(self, node_id, ancestor_id):
+        current = node_id
+        seen = set()
+        while current:
+            if current == ancestor_id:
+                return True
+            if current in seen:
+                return False
+            seen.add(current)
+            row = self.conn.execute(
+                "SELECT parent_id FROM nodes WHERE id=?", (current,)
+            ).fetchone()
+            if not row:
+                return False
+            current = row["parent_id"]
+        return False
+
+    def create_node(self, parent_id, name):
+        name = self._clean_node_name(name)
+        with self.lock, self.conn:
+            if parent_id:
+                if not self.conn.execute(
+                    "SELECT 1 FROM nodes WHERE id=?", (parent_id,)
+                ).fetchone():
+                    raise ValueError("父层级不存在")
+            if self._find_sibling_locked(parent_id, name):
+                raise ValueError("同级已存在同名文件夹")
+            node_id = self._add_node_locked(parent_id, name)
+        return self.node_info(node_id)
+
+    def rename_node(self, node_id, name):
+        name = self._clean_node_name(name)
+        with self.lock, self.conn:
+            row = self.conn.execute(
+                "SELECT id, parent_id, name FROM nodes WHERE id=?", (node_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("层级不存在")
+            if self._find_sibling_locked(row["parent_id"], name, exclude_id=node_id):
+                raise ValueError("同级已存在同名文件夹")
+            self.conn.execute("UPDATE nodes SET name=? WHERE id=?", (name, node_id))
+        return self.node_info(node_id)
+
+    def move_node(self, node_id, parent_id):
+        if parent_id == 0:
+            parent_id = None
+        with self.lock, self.conn:
+            row = self.conn.execute(
+                "SELECT id, parent_id, name FROM nodes WHERE id=?", (node_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("层级不存在")
+            if parent_id is not None:
+                if not self.conn.execute(
+                    "SELECT 1 FROM nodes WHERE id=?", (parent_id,)
+                ).fetchone():
+                    raise ValueError("目标层级不存在")
+                if parent_id == node_id or self._is_descendant_locked(parent_id, node_id):
+                    raise ValueError("不能移动到自身或子层级")
+            if self._find_sibling_locked(parent_id, row["name"], exclude_id=node_id):
+                raise ValueError("目标层级已存在同名文件夹")
+            self.conn.execute(
+                "UPDATE nodes SET parent_id=? WHERE id=?", (parent_id, node_id)
+            )
+        return self.node_info(node_id)
+
+    def delete_node(self, node_id):
+        with self.lock, self.conn:
+            if not self.conn.execute(
+                "SELECT 1 FROM nodes WHERE id=?", (node_id,)
+            ).fetchone():
+                raise ValueError("层级不存在")
+            node_ids = self._descendant_ids_locked(node_id)
+            doc_rows = []
+            for chunk in _chunks(node_ids):
+                marks = ",".join("?" for _ in chunk)
+                doc_rows.extend(
+                    self.conn.execute(
+                        "SELECT id, vault_name FROM docs WHERE node_id IN (%s)" % marks,
+                        chunk,
+                    ).fetchall()
+                )
+            doc_ids = [row["id"] for row in doc_rows]
+            vault_names = [row["vault_name"] for row in doc_rows]
+            self._delete_fts_locked(doc_ids)
+            for chunk in _chunks(node_ids):
+                marks = ",".join("?" for _ in chunk)
+                self.conn.execute(
+                    "UPDATE watch_files SET node_id=NULL WHERE node_id IN (%s)" % marks,
+                    chunk,
+                )
+                self.conn.execute(
+                    "DELETE FROM docs WHERE node_id IN (%s)" % marks, chunk
+                )
+                self.conn.execute(
+                    "DELETE FROM nodes WHERE id IN (%s)" % marks, chunk
+                )
+        for vault_name in vault_names:
+            self._remove_vault_file(vault_name)
+        return {"deleted_nodes": len(node_ids), "deleted_docs": len(doc_ids)}
+
+    # ------------------------------------------------------------ 层级树
+    def _node_path_locked(self, node_id):
+        chain = []
+        seen = set()
+        current = node_id
+        while current:
+            if current in seen:
+                break
+            seen.add(current)
+            row = self.conn.execute(
+                "SELECT id, parent_id, name FROM nodes WHERE id=?", (current,)
+            ).fetchone()
+            if not row:
+                break
+            chain.append({"id": row["id"], "name": row["name"]})
+            current = row["parent_id"]
+        chain.reverse()
+        return chain
+
+    def node_path(self, node_id):
+        if not node_id:
+            return []
+        with self.lock:
+            return self._node_path_locked(node_id)
+
+    def node_paths(self, node_ids):
+        result = {}
+        with self.lock:
+            for node_id in set(n for n in node_ids if n):
+                result[node_id] = [n["name"] for n in self._node_path_locked(node_id)]
+        return result
+
+    def _has_children_locked(self, node_id):
+        row = self.conn.execute(
+            "SELECT 1 FROM nodes WHERE parent_id=? "
+            "UNION ALL SELECT 1 FROM docs WHERE node_id=? LIMIT 1",
+            (node_id, node_id),
+        ).fetchone()
+        return bool(row)
+
+    def tree(self, parent_id):
+        with self.lock:
+            if parent_id:
+                if not self.conn.execute(
+                    "SELECT 1 FROM nodes WHERE id=?", (parent_id,)
+                ).fetchone():
+                    raise ValueError("层级不存在")
+                node_rows = self.conn.execute(
+                    "SELECT id, name FROM nodes WHERE parent_id=? ORDER BY name COLLATE NOCASE",
+                    (parent_id,),
+                ).fetchall()
+                doc_rows = self.conn.execute(
+                    "SELECT id, node_id, name, ext, size, created_at FROM docs "
+                    "WHERE node_id=? ORDER BY name COLLATE NOCASE",
+                    (parent_id,),
+                ).fetchall()
+            else:
+                node_rows = self.conn.execute(
+                    "SELECT id, name FROM nodes WHERE parent_id IS NULL ORDER BY name COLLATE NOCASE"
+                ).fetchall()
+                doc_rows = self.conn.execute(
+                    "SELECT id, node_id, name, ext, size, created_at FROM docs "
+                    "WHERE node_id IS NULL ORDER BY name COLLATE NOCASE"
+                ).fetchall()
+
+            nodes = [
+                {
+                    "id": row["id"],
+                    "name": row["name"],
+                    "has_children": self._has_children_locked(row["id"]),
+                }
+                for row in node_rows
+            ]
+            docs = [
+                {
+                    "id": row["id"],
+                    "node_id": row["node_id"],
+                    "name": row["name"],
+                    "ext": row["ext"] or "",
+                    "size": row["size"],
+                    "created_at": row["created_at"],
+                }
+                for row in doc_rows
+            ]
+            path = self._node_path_locked(parent_id) if parent_id else []
+            return {"parent_id": parent_id or 0, "path": path, "nodes": nodes, "docs": docs}
+
+    # ------------------------------------------------------------ 文档
+    def get_doc(self, doc_id):
+        with self.lock:
+            return self.conn.execute("SELECT * FROM docs WHERE id=?", (doc_id,)).fetchone()
+
+    def _insert_doc_locked(self, name, node_id, size, vault_name):
+        ext = os.path.splitext(name)[1].lower()
+        cursor = self.conn.execute(
+            "INSERT INTO docs(node_id, name, ext, size, created_at, vault_name) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (node_id, name, ext, size, time.time(), vault_name),
+        )
+        doc_id = cursor.lastrowid
+        self._insert_fts_locked(doc_id, name)
+        return doc_id, ext
+
+    def rename_doc(self, doc_id, name):
+        name = self._clean_doc_name(name)
+        with self.lock, self.conn:
+            row = self.conn.execute(
+                "SELECT id, name FROM docs WHERE id=?", (doc_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("文档不存在")
+            ext = os.path.splitext(name)[1].lower()
+            self.conn.execute(
+                "UPDATE docs SET name=?, ext=? WHERE id=?", (name, ext, doc_id)
+            )
+            self._delete_fts_locked([doc_id])
+            self._insert_fts_locked(doc_id, name)
+        return {"id": doc_id, "name": name, "ext": ext}
+
+    def move_doc(self, doc_id, node_id):
+        if node_id == 0:
+            node_id = None
+        with self.lock, self.conn:
+            if not self.conn.execute(
+                "SELECT 1 FROM docs WHERE id=?", (doc_id,)
+            ).fetchone():
+                raise ValueError("文档不存在")
+            if node_id and not self.conn.execute(
+                "SELECT 1 FROM nodes WHERE id=?", (node_id,)
+            ).fetchone():
+                raise ValueError("目标层级不存在")
+            self.conn.execute(
+                "UPDATE docs SET node_id=? WHERE id=?", (node_id, doc_id)
+            )
+        return {"id": doc_id, "node_id": node_id}
+
+    def delete_doc(self, doc_id):
+        with self.lock, self.conn:
+            row = self.conn.execute(
+                "SELECT id, vault_name FROM docs WHERE id=?", (doc_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("文档不存在")
+            self._delete_fts_locked([doc_id])
+            self.conn.execute("DELETE FROM docs WHERE id=?", (doc_id,))
+        self._remove_vault_file(row["vault_name"])
+        return {"deleted_docs": 1}
+
+    def _remove_vault_file(self, vault_name):
+        try:
+            os.remove(os.path.join(self.vault, vault_name))
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ 导入 / 上传
+    def import_upload(self, reader, name, node_id, rel_path, provider, key, expected_size=None):
+        dirs, name = self.parse_relative_path(rel_path, name)
+        if not is_document_name(name, self._document_extension_set):
+            ext = os.path.splitext(name)[1].lower()
+            if ext:
+                raise ValueError("不支持的文件类型：%s" % ext)
+            raise ValueError("不支持没有扩展名的文件：%s" % name)
+        if dirs:
+            # 目录上传：跳过隐藏/临时/无关名称。
+            if any(is_ignored_upload_segment(part) for part in dirs) or is_ignored_upload_segment(name):
+                raise ValueError("目录上传包含隐藏/临时文件或无关目录：%s" % name)
+        with self.lock, self.conn:
+            if node_id and not self.conn.execute(
+                "SELECT 1 FROM nodes WHERE id=?", (node_id,)
+            ).fetchone():
+                raise ValueError("目标层级不存在")
+            parent_id = node_id or None
+            for part in dirs:
+                parent_id = self._ensure_child_node_locked(parent_id, part)
+
+        vault_name = uuid.uuid4().hex + ".dsp"
+        dst = os.path.join(self.vault, vault_name)
+        try:
+            info = provider.encrypt_stream(reader, dst, key)
+            if expected_size is not None and info["size"] != expected_size:
+                raise ValueError("上传大小不一致")
+            if not provider.verify_stream(dst, key):
+                raise ValueError("加密校验失败")
+            with self.lock, self.conn:
+                doc_id, ext = self._insert_doc_locked(name, parent_id, info["size"], vault_name)
+        except Exception:
+            self._remove_vault_file(vault_name)
+            raise
+        return {
+            "id": doc_id,
+            "node_id": parent_id,
+            "name": name,
+            "ext": ext,
+            "size": info["size"],
+        }
+
+    def import_move_file(self, source_path, node_id, provider, key, trash_destination=None, doc_name=None):
+        """加密 -> 回读比对 -> 把源文件移入项目 trash 目录。用于监控目录任务导入。"""
+        name = self._clean_doc_name(doc_name or os.path.basename(source_path))
+        with self.lock, self.conn:
+            if node_id and not self.conn.execute(
+                "SELECT 1 FROM nodes WHERE id=?", (node_id,)
+            ).fetchone():
+                raise ValueError("目标层级不存在")
+        vault_name = uuid.uuid4().hex + ".dsp"
+        dst = os.path.join(self.vault, vault_name)
+        try:
+            info = provider.encrypt_stream(source_path, dst, key)
+            if not provider.verify_matches_source(dst, source_path, key):
+                raise ValueError("加密校验失败，源文件未移动")
+            with self.lock, self.conn:
+                doc_id, ext = self._insert_doc_locked(name, node_id, info["size"], vault_name)
+            try:
+                trash_path = self._move_source_to_trash(source_path, trash_destination)
+            except Exception as exc:
+                with self.lock, self.conn:
+                    self._delete_fts_locked([doc_id])
+                    self.conn.execute("DELETE FROM docs WHERE id=?", (doc_id,))
+                raise ValueError("加密成功，但移动源文件到 trash 失败：%s" % exc)
+        except Exception:
+            self._remove_vault_file(vault_name)
+            raise
+        return {
+            "id": doc_id,
+            "node_id": node_id,
+            "name": name,
+            "ext": ext,
+            "size": info["size"],
+            "trash_path": trash_path,
+        }
+
+    def _trash_destination_for_task(self, task, batch):
+        """为每个导入批次生成唯一目录，并在其中保留监控目录和源相对路径。"""
+        watch_path = task.get("watch_path") or ""
+        watch_name = os.path.basename(os.path.normpath(watch_path)) if watch_path else ""
+        if not watch_name:
+            watch_name = "watch"
+        watch_part = "watch-%s-%s" % (task["watch_id"], watch_name)
+        parts = [
+            part for part in str(task.get("rel_path") or "").replace("\\", "/").split("/")
+            if part not in ("", ".", "..")
+        ]
+        if not parts:
+            parts = [task["name"]]
+        return os.path.join(self.trash_dir, batch, watch_part, *parts)
+
+    def _move_source_to_trash(self, source_path, destination=None):
+        """把导入完成的源文件移入 trash；目标重名时追加序号，避免覆盖。"""
+        with self._trash_lock:
+            os.makedirs(self.trash_dir, exist_ok=True)
+            self._chmod(self.trash_dir, 0o700)
+            if destination:
+                root = os.path.abspath(self.trash_dir)
+                target = os.path.abspath(destination)
+                try:
+                    inside = os.path.commonpath([root, target]) == root
+                except ValueError:
+                    inside = False
+                if not inside:
+                    raise ValueError("trash 目标路径越界")
+            else:
+                target = os.path.join(self.trash_dir, os.path.basename(source_path))
+            target = self._unique_trash_path(target)
+            parent = os.path.dirname(target)
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            self._chmod(parent, 0o700)
+            shutil.move(source_path, target)
+            return target
+
+    @staticmethod
+    def _unique_trash_path(path):
+        if not os.path.exists(path):
+            return path
+        stem, ext = os.path.splitext(path)
+        counter = 2
+        while True:
+            candidate = "%s (%d)%s" % (stem, counter, ext)
+            if not os.path.exists(candidate):
+                return candidate
+            counter += 1
+
+    # ------------------------------------------------------------ 搜索支持
+    def fts_candidates(self, match, limit=500):
+        if not self._fts_available():
+            return []
+        with self.lock:
+            try:
+                return self.conn.execute(
+                    "SELECT d.id, d.node_id, d.name, d.ext, d.size, bm25(docs_fts) AS rank "
+                    "FROM docs_fts JOIN docs d ON d.id = docs_fts.doc_id "
+                    "WHERE docs_fts MATCH ? ORDER BY rank LIMIT ?",
+                    (match, limit),
+                ).fetchall()
+            except sqlite3.Error:
+                return []
+
+    def like_candidates(self, terms, limit=500):
+        sql = (
+            "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs WHERE "
+            + " AND ".join(["name LIKE ? ESCAPE '\\'"] * len(terms))
+            + " LIMIT ?"
+        )
+        params = ["%" + _like_escape(term) + "%" for term in terms] + [limit]
+        with self.lock:
+            return self.conn.execute(sql, params).fetchall()
+
+    def sample_docs(self, limit=20000):
+        with self.lock:
+            return self.conn.execute(
+                "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs LIMIT ?",
+                (limit + 1,),
+            ).fetchall()
+
+    # ------------------------------------------------------------ 监控目录
+    def _is_inside_data(self, path):
+        try:
+            return os.path.commonpath([os.path.abspath(path), self.data_dir]) == self.data_dir
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _skip_watch_name(name):
+        lower = name.lower()
+        return (
+            name.startswith(".")
+            or name.startswith("~$")
+            or lower in WATCH_SKIP_NAMES
+            or lower.endswith(TEMP_FILE_SUFFIXES)
+        )
+
+    def _iter_watch_files(self, root, recursive):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            kept = []
+            for name in sorted(dirnames):
+                full = os.path.join(dirpath, name)
+                if self._skip_watch_name(name) or name.lower() in WATCH_SKIP_DIR_NAMES:
+                    continue
+                if os.path.islink(full) or self._is_inside_data(full):
+                    continue
+                kept.append(name)
+            dirnames[:] = kept if recursive else []
+            for name in sorted(filenames):
+                if self._skip_watch_name(name):
+                    continue
+                if not is_document_name(name, self._document_extension_set):
+                    continue
+                full = os.path.join(dirpath, name)
+                if os.path.islink(full) or self._is_inside_data(full):
+                    continue
+                try:
+                    stat = os.stat(full)
+                except OSError:
+                    continue
+                if not os.path.isfile(full):
+                    continue
+                rel_path = os.path.relpath(full, root).replace(os.sep, "/")
+                yield rel_path, full, stat.st_size, stat.st_mtime
+
+    def list_watches(self):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT w.*, (SELECT COUNT(*) FROM watch_files f WHERE f.watch_id=w.id "
+                "AND f.state IN ('pending','failed','changed','missing','importing')) AS pending_count "
+                "FROM watch_dirs w ORDER BY w.path"
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def sync_watches(self, entries):
+        """把 watch_dirs 同步为后台配置中的列表。
+
+        配置是启动时的唯一来源：不在配置里的监控目录会被移除（其
+        watch_files 任务随外键级联删除，已导入文档不受影响）。
+        允许配置尚不存在的路径；扫描时会在 last_error 中显示“目录不存在”。
+        """
+        if isinstance(entries, (str, dict)):
+            entries = [entries]
+        normalized = []
+        errors = []
+        seen = set()
+        for entry in entries or []:
+            if isinstance(entry, str):
+                item = {"path": entry}
+            elif isinstance(entry, dict):
+                item = dict(entry)
+            else:
+                errors.append("忽略无效配置项: %r" % (entry,))
+                continue
+            raw_path = str(item.get("path") or "").strip()
+            if not raw_path:
+                errors.append("忽略空路径配置项")
+                continue
+            path = os.path.abspath(os.path.expanduser(raw_path))
+            if path in seen:
+                continue
+            seen.add(path)
+            if self._is_inside_data(path):
+                errors.append("监控目录不能位于数据目录内: %s" % path)
+                continue
+            normalized.append(
+                {
+                    "path": path,
+                    "recursive": bool(item.get("recursive", True)),
+                    "include_existing": bool(item.get("include_existing", False)),
+                    "enabled": bool(item.get("enabled", True)),
+                }
+            )
+
+        now = time.time()
+        added = 0
+        updated = 0
+        removed = 0
+        with self.lock, self.conn:
+            existing = {
+                row["path"]: dict(row)
+                for row in self.conn.execute("SELECT * FROM watch_dirs").fetchall()
+            }
+            for path, row in existing.items():
+                if path in seen:
+                    continue
+                self.conn.execute("DELETE FROM watch_dirs WHERE id=?", (row["id"],))
+                removed += 1
+
+            for item in normalized:
+                row = existing.get(item["path"])
+                if row is None:
+                    self.conn.execute(
+                        "INSERT INTO watch_dirs(path, recursive, include_existing, enabled, created_at) "
+                        "VALUES(?, ?, ?, ?, ?)",
+                        (
+                            item["path"],
+                            1 if item["recursive"] else 0,
+                            1 if item["include_existing"] else 0,
+                            1 if item["enabled"] else 0,
+                            now,
+                        ),
+                    )
+                    added += 1
+                    continue
+                self.conn.execute(
+                    "UPDATE watch_dirs SET recursive=?, include_existing=?, enabled=? WHERE id=?",
+                    (
+                        1 if item["recursive"] else 0,
+                        1 if item["include_existing"] else 0,
+                        1 if item["enabled"] else 0,
+                        row["id"],
+                    ),
+                )
+                updated += 1
+                if item["include_existing"] and not row["include_existing"]:
+                    # 配置从“仅基线”改为“包含已有文件”时，把基线转为待导入。
+                    self.conn.execute(
+                        "UPDATE watch_files SET state='pending', error=NULL, updated_at=? "
+                        "WHERE watch_id=? AND state='baseline'",
+                        (now, row["id"]),
+                    )
+        return {"added": added, "updated": updated, "removed": removed, "errors": errors}
+
+    def scan_watch(self, watch_id):
+        with self.lock:
+            watch = self.conn.execute(
+                "SELECT * FROM watch_dirs WHERE id=?", (watch_id,)
+            ).fetchone()
+            if not watch:
+                raise ValueError("监控目录不存在")
+            watch = dict(watch)
+        root = watch["path"]
+        if not os.path.isdir(root):
+            with self.lock, self.conn:
+                self.conn.execute(
+                    "UPDATE watch_dirs SET last_scan_at=?, last_error=? WHERE id=?",
+                    (time.time(), "目录不存在", watch_id),
+                )
+            return {"total": 0, "created": 0, "missing": 0, "error": "目录不存在"}
+
+        recursive = bool(watch["recursive"])
+        first_scan = watch["last_scan_at"] is None
+        include_existing = bool(watch["include_existing"])
+        files = list(self._iter_watch_files(root, recursive))
+        now = time.time()
+        created = 0
+        missing = 0
+        with self.lock, self.conn:
+            existing = {
+                row["rel_path"]: row
+                for row in self.conn.execute(
+                    "SELECT * FROM watch_files WHERE watch_id=?", (watch_id,)
+                ).fetchall()
+            }
+            seen = set()
+            for rel_path, full, size, mtime in files:
+                seen.add(rel_path)
+                name = os.path.basename(full)
+                row = existing.get(rel_path)
+                if row is None:
+                    state = "baseline" if (first_scan and not include_existing) else "pending"
+                    self.conn.execute(
+                        "INSERT INTO watch_files(watch_id, rel_path, source_path, name, size, mtime, "
+                        "state, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (watch_id, rel_path, full, name, size, mtime, state, now, now),
+                    )
+                    if state == "pending":
+                        created += 1
+                    continue
+
+                state = row["state"]
+                if state == "missing":
+                    self.conn.execute(
+                        "UPDATE watch_files SET source_path=?, name=?, size=?, mtime=?, state='pending', "
+                        "error=NULL, updated_at=? WHERE id=?",
+                        (full, name, size, mtime, now, row["id"]),
+                    )
+                    created += 1
+                elif state in ("pending", "importing"):
+                    self.conn.execute(
+                        "UPDATE watch_files SET source_path=?, name=?, size=?, mtime=?, updated_at=? "
+                        "WHERE id=?",
+                        (full, name, size, mtime, now, row["id"]),
+                    )
+                elif state in ("failed", "changed"):
+                    new_state = state
+                    if size != row["size"] or abs(mtime - row["mtime"]) > 1e-6:
+                        new_state = "changed"
+                    self.conn.execute(
+                        "UPDATE watch_files SET source_path=?, name=?, size=?, mtime=?, state=?, "
+                        "updated_at=? WHERE id=?",
+                        (full, name, size, mtime, new_state, now, row["id"]),
+                    )
+                elif state == "imported":
+                    # 源文件已被移走；同路径再次出现视为新文件
+                    self.conn.execute(
+                        "UPDATE watch_files SET source_path=?, name=?, size=?, mtime=?, state='pending', "
+                        "error=NULL, imported_doc_id=NULL, import_name=NULL, updated_at=? WHERE id=?",
+                        (full, name, size, mtime, now, row["id"]),
+                    )
+                    created += 1
+                elif state in ("baseline", "ignored"):
+                    self.conn.execute(
+                        "UPDATE watch_files SET updated_at=? WHERE id=?", (now, row["id"])
+                    )
+
+            for rel_path, row in existing.items():
+                if rel_path in seen:
+                    continue
+                if row["state"] in ("pending", "failed", "changed"):
+                    self.conn.execute(
+                        "UPDATE watch_files SET state='missing', error=?, updated_at=? WHERE id=?",
+                        ("源文件不存在", now, row["id"]),
+                    )
+                    missing += 1
+
+            self.conn.execute(
+                "UPDATE watch_dirs SET last_scan_at=?, last_error=NULL WHERE id=?",
+                (now, watch_id),
+            )
+        return {"total": len(files), "created": created, "missing": missing}
+
+    def scan_all_watches(self):
+        results = {}
+        for watch in self.list_watches():
+            if not watch["enabled"]:
+                continue
+            try:
+                results[watch["id"]] = self.scan_watch(watch["id"])
+            except Exception as exc:  # pragma: no cover - 防御
+                with self.lock, self.conn:
+                    self.conn.execute(
+                        "UPDATE watch_dirs SET last_error=?, last_scan_at=? WHERE id=?",
+                        (str(exc), time.time(), watch["id"]),
+                    )
+                results[watch["id"]] = {"error": str(exc)}
+        return results
+
+    def pending_task_count(self):
+        with self.lock:
+            return self.conn.execute(
+                "SELECT COUNT(*) FROM watch_files WHERE state IN "
+                "('pending','failed','changed','missing','importing')"
+            ).fetchone()[0]
+
+    def list_tasks(self, watch_id=None, include_all=False):
+        states = ACTIVE_TASK_STATES if not include_all else None
+        sql = (
+            "SELECT f.*, w.path AS watch_path FROM watch_files f "
+            "JOIN watch_dirs w ON w.id=f.watch_id"
+        )
+        clauses = []
+        params = []
+        if states:
+            clauses.append("f.state IN (%s)" % ",".join("?" for _ in states))
+            params.extend(states)
+        if watch_id:
+            clauses.append("f.watch_id=?")
+            params.append(watch_id)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY f.created_at, f.id"
+        with self.lock:
+            rows = self.conn.execute(sql, params).fetchall()
+            node_ids = [row["node_id"] for row in rows if row["node_id"]]
+            path_map = {}
+            for node_id in set(node_ids):
+                path_map[node_id] = [n["name"] for n in self._node_path_locked(node_id)]
+            tasks = []
+            for row in rows:
+                item = dict(row)
+                item["state_label"] = TASK_STATE_LABELS.get(row["state"], row["state"])
+                item["display_name"] = row["import_name"] or row["name"]
+                parts = row["rel_path"].split("/")
+                item["suggested_dirs"] = parts[:-1]
+                item["node_path"] = path_map.get(row["node_id"], []) if row["node_id"] else []
+                tasks.append(item)
+            return tasks
+
+    def rename_task(self, task_id, name):
+        """重命名待导入任务导入后的文档名，不修改监控目录中的源文件。"""
+        name = self._clean_doc_name(name)
+        if not is_document_name(name, self._document_extension_set):
+            ext = os.path.splitext(name)[1].lower()
+            if ext:
+                raise ValueError("不支持的文件类型：%s" % ext)
+            raise ValueError("文件名需要包含扩展名")
+        with self.lock, self.conn:
+            row = self.conn.execute(
+                "SELECT id, name, state FROM watch_files WHERE id=?", (task_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("任务不存在")
+            if row["state"] not in ("pending", "failed", "changed", "missing"):
+                raise ValueError("该任务当前不可重命名")
+            import_name = None if name == row["name"] else name
+            self.conn.execute(
+                "UPDATE watch_files SET import_name=?, updated_at=? WHERE id=?",
+                (import_name, time.time(), task_id),
+            )
+        return {
+            "id": task_id,
+            "name": row["name"],
+            "display_name": name,
+            "import_name": import_name,
+        }
+
+    def set_task_node(self, task_id, node_id):
+        if node_id == 0:
+            node_id = None
+        with self.lock, self.conn:
+            if not self.conn.execute(
+                "SELECT 1 FROM watch_files WHERE id=?", (task_id,)
+            ).fetchone():
+                raise ValueError("任务不存在")
+            if node_id and not self.conn.execute(
+                "SELECT 1 FROM nodes WHERE id=?", (node_id,)
+            ).fetchone():
+                raise ValueError("目标层级不存在")
+            self.conn.execute(
+                "UPDATE watch_files SET node_id=?, updated_at=? WHERE id=?",
+                (node_id, time.time(), task_id),
+            )
+        return {"id": task_id, "node_id": node_id}
+
+    def ignore_tasks(self, task_ids):
+        count = 0
+        with self.lock, self.conn:
+            for task_id in task_ids:
+                cursor = self.conn.execute(
+                    "UPDATE watch_files SET state='ignored', error=NULL, updated_at=? "
+                    "WHERE id=? AND state IN ('pending','failed','changed','missing')",
+                    (time.time(), task_id),
+                )
+                count += cursor.rowcount
+        return count
+
+    def import_tasks(self, task_ids, base_node_id, preserve_structure, provider, key, progress=None):
+        with self.lock:
+            if base_node_id and not self.conn.execute(
+                "SELECT 1 FROM nodes WHERE id=?", (base_node_id,)
+            ).fetchone():
+                raise ValueError("目标层级不存在")
+            tasks = []
+            for task_id in task_ids:
+                row = self.conn.execute(
+                    "SELECT f.*, w.path AS watch_path FROM watch_files f "
+                    "LEFT JOIN watch_dirs w ON w.id=f.watch_id WHERE f.id=?",
+                    (task_id,),
+                ).fetchone()
+                if row:
+                    tasks.append(dict(row))
+        total = len(tasks)
+        trash_batch = None
+        if total:
+            trash_batch = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+        done = 0
+        failed = 0
+        imported = 0
+        errors = []
+        seen_sources = set()
+        for task in tasks:
+            done += 1
+            label = task.get("import_name") or task["name"]
+            if task["state"] not in ACTIVE_TASK_STATES:
+                failed += 1
+                if progress:
+                    progress(done, total, label, "任务状态不可导入")
+                continue
+            if task["source_path"] in seen_sources:
+                failed += 1
+                with self.lock, self.conn:
+                    self.conn.execute(
+                        "UPDATE watch_files SET state='failed', error=? WHERE id=?",
+                        ("与另一个任务指向同一个源文件", task["id"]),
+                    )
+                if progress:
+                    progress(done, total, label, "重复源文件")
+                continue
+            seen_sources.add(task["source_path"])
+
+            if not os.path.isfile(task["source_path"]):
+                failed += 1
+                with self.lock, self.conn:
+                    self.conn.execute(
+                        "UPDATE watch_files SET state='missing', error=? WHERE id=?",
+                        ("源文件不存在", task["id"]),
+                    )
+                if progress:
+                    progress(done, total, label, "源文件不存在")
+                continue
+            try:
+                stat = os.stat(task["source_path"])
+            except OSError:
+                failed += 1
+                continue
+            if stat.st_size != task["size"] or abs(stat.st_mtime - task["mtime"]) > 1e-6:
+                failed += 1
+                with self.lock, self.conn:
+                    self.conn.execute(
+                        "UPDATE watch_files SET state='changed', error=? WHERE id=?",
+                        ("文件在扫描后发生变化，请重新扫描后再导入", task["id"]),
+                    )
+                if progress:
+                    progress(done, total, label, "文件已变化")
+                continue
+
+            base_for_task = task["node_id"] if task["node_id"] else base_node_id
+            dirs = task["rel_path"].split("/")[:-1] if preserve_structure else []
+            try:
+                with self.lock, self.conn:
+                    self.conn.execute(
+                        "UPDATE watch_files SET state='importing', error=NULL, updated_at=? WHERE id=?",
+                        (time.time(), task["id"]),
+                    )
+                with self.lock, self.conn:
+                    parent = base_for_task
+                    for part in dirs:
+                        parent = self._ensure_child_node_locked(parent, part)
+                trash_destination = self._trash_destination_for_task(task, trash_batch)
+                doc = self.import_move_file(
+                    task["source_path"], parent, provider, key,
+                    trash_destination=trash_destination,
+                    doc_name=task.get("import_name") or task["name"],
+                )
+                with self.lock, self.conn:
+                    self.conn.execute(
+                        "UPDATE watch_files SET state='imported', imported_doc_id=?, error=NULL, "
+                        "updated_at=? WHERE id=?",
+                        (doc["id"], time.time(), task["id"]),
+                    )
+                imported += 1
+                if progress:
+                    progress(done, total, label, None)
+            except Exception as exc:
+                failed += 1
+                message = str(exc) or "导入失败"
+                errors.append("%s: %s" % (label, message))
+                with self.lock, self.conn:
+                    self.conn.execute(
+                        "UPDATE watch_files SET state='failed', error=?, updated_at=? WHERE id=?",
+                        (message, time.time(), task["id"]),
+                    )
+                if progress:
+                    progress(done, total, label, message)
+        return {
+            "total": total,
+            "done": done,
+            "imported": imported,
+            "failed": failed,
+            "errors": errors,
+        }

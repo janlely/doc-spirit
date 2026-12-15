@@ -1,0 +1,52 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*.pyd
+*.egg-info/
+.venv/
+venv/
+env/
+.python-version
+
+# ---------- 测试 / 类型检查缓存 ----------
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---------- 运行时数据（数据库 + 加密保险库）----------
+data/
+demo_data/
+encrypted_test/
+
+# ---------- 监控目录、待导入文件和回收目录 ----------
+waiting/
+trash/
+
+# ---------- 发布产物 ----------
+dist/
+*.tar.gz
+*.zip
+
+# ---------- 日志与临时文件 ----------
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*.pid
+
+# ---------- 系统 / 编辑器 ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.code-workspace
+
+# ---------- 本地配置与密钥 ----------
+config.local.py
+.env
+.env.*
