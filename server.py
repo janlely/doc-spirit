@@ -47,7 +47,7 @@ from search import SearchEngine, normalize_search_method
 from store import IMAGE_EXTENSIONS, SourceChangedError, Store
 
 APP_NAME = "Doc Spirit"
-APP_VERSION = "0.9.16"
+APP_VERSION = "0.9.17"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
 
@@ -1425,7 +1425,7 @@ def _static_path(url_path):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DocSpirit/0.9.16"
+    server_version = "DocSpirit/0.9.17"
 
     def log_message(self, fmt, *args):
         if args and str(args[0]).startswith(("4", "5")):

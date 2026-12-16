@@ -719,9 +719,6 @@ function renderBrowseToolbar(data) {
   if (hasItems) {
     tb.appendChild(toolbarButton('批量操作', 'ghost', enterBatchMode));
   }
-  if (state.node) {
-    tb.appendChild(toolbarButton('删除', 'danger-ghost', () => deleteCurrentNode()));
-  }
   const spacer = document.createElement('span');
   spacer.className = 'spacer';
   tb.appendChild(spacer);
@@ -1645,11 +1642,6 @@ async function deleteNode(nodeId) {
   } catch (err) {
     toast(err.message, true);
   }
-}
-
-async function deleteCurrentNode() {
-  if (!state.node) return;
-  await deleteNode(state.node);
 }
 
 async function renameDoc(docId, currentName) {
