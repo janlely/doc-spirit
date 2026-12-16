@@ -45,6 +45,13 @@ button{cursor:pointer}
 .ghost{border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:7px 12px}
 .ghost:hover{border-color:var(--accent);color:var(--accent)}
 .top-actions{display:flex;align-items:center;gap:8px;margin-left:auto;flex:0 0 auto}
+.export-status{display:inline-flex;align-items:center;gap:7px;max-width:340px;padding:6px 10px;border:1px solid var(--accent);border-radius:8px;background:var(--accent-soft);color:var(--accent);font-size:12px;line-height:1.3}
+.export-status-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.export-status.error{border-color:var(--danger);background:var(--danger-soft);color:var(--danger)}
+.export-status.done{border-color:var(--ok);background:var(--ok-soft);color:var(--ok)}
+.export-status.done .export-spinner,.export-status.error .export-spinner{display:none}
+.export-spinner{width:11px;height:11px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:export-spin .8s linear infinite;flex:0 0 auto}
+@keyframes export-spin{to{transform:rotate(360deg)}}
 .watch-wrap{position:relative}
 .watch-btn,.task-hint{display:inline-flex;align-items:center;gap:7px;padding:7px 11px;white-space:nowrap}
 .monitor-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);flex:0 0 auto}

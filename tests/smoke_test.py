@@ -505,6 +505,12 @@ def main():
             and b"text-editor-split" in js and b".text-editor-split" in css
             and b"img.md-image" in css,
         )
+        check(
+            "文档导出与搜索结果菜单已接入前端",
+            b"function batchExport" in js and "导出到…".encode("utf-8") in js
+            and b"function docMenuButton" in js and b"docMenuButton(result)" in js
+            and b"batchExportBtn" in js and b"/api/export/manifest" in js,
+        )
         status, _ = request(base, "GET", "/../server.py")
         check("路径穿越被拒绝", status == 404)
 
@@ -738,6 +744,112 @@ def main():
             and '<img class="md-image" src="/api/assets/%s"' % png_sha
             in asset_markdown.get("html", ""),
             asset_markdown,
+        )
+
+        # ---------------------------------------------------- 导出
+        status, export_manifest = request(
+            base,
+            "POST",
+            "/api/export/manifest",
+            {"doc_ids": [doc1["doc"]["id"]], "node_ids": []},
+        )
+        check(
+            "单文档导出清单",
+            status == 200 and export_manifest.get("total") == 1
+            and export_manifest["files"][0]["path"] == ["2025年财务报告.txt"],
+            export_manifest,
+        )
+        status, folder_manifest = request(
+            base,
+            "POST",
+            "/api/export/manifest",
+            {"doc_ids": [], "node_ids": [finance_id]},
+        )
+        folder_files = folder_manifest.get("files", []) if isinstance(folder_manifest, dict) else []
+        check(
+            "文件夹导出清单保留层级",
+            status == 200 and folder_files
+            and all(item["path"][0] == "财务" for item in folder_files)
+            and not any(item["name"] == "说明.pdf" for item in folder_files),
+            [(item["name"], item["path"]) for item in folder_files],
+        )
+        status, finance_tree = request(base, "GET", "/api/tree?parent_id=%d" % finance_id)
+        exchange_id = next(
+            node["id"] for node in finance_tree.get("nodes", [])
+            if node["name"] == "往来"
+        )
+        status, nested_folder_manifest = request(
+            base,
+            "POST",
+            "/api/export/manifest",
+            {"doc_ids": [], "node_ids": [exchange_id]},
+        )
+        nested_paths = [
+            item["path"] for item in nested_folder_manifest.get("files", [])
+        ]
+        check(
+            "导出选中文件夹从自身一级开始",
+            status == 200 and nested_paths
+            and all(path[0] == "往来" for path in nested_paths)
+            and all("财务" not in path for path in nested_paths),
+            nested_paths,
+        )
+        status, nested_doc_manifest = request(
+            base,
+            "POST",
+            "/api/export/manifest",
+            {"doc_ids": [doc3["doc"]["id"]], "node_ids": []},
+        )
+        nested_doc_paths = [
+            item["path"] for item in nested_doc_manifest.get("files", [])
+        ]
+        check(
+            "导出选中文件仅保留文件名",
+            status == 200 and nested_doc_paths == [["说明.txt"]],
+            nested_doc_paths,
+        )
+        status, export_headers, export_bytes = request_raw(
+            base, "/api/docs/%d/export" % doc1["doc"]["id"]
+        )
+        check(
+            "单文档导出返回原始内容",
+            status == 200 and export_bytes == finance_report
+            and "attachment" in (export_headers.get("Content-Disposition") or ""),
+            (status, export_headers.get("Content-Disposition"), len(export_bytes)),
+        )
+        status, _, image_export = request_raw(
+            base, "/api/docs/%d/export" % image_id
+        )
+        check(
+            "图片导出返回明文原始字节",
+            status == 200 and image_export == png_bytes,
+            (status, len(image_export)),
+        )
+        status, empty_manifest = request(
+            base, "POST", "/api/export/manifest", {"doc_ids": [], "node_ids": []}
+        )
+        check(
+            "空导出清单",
+            status == 200 and empty_manifest.get("files") == [],
+            empty_manifest,
+        )
+        status, invalid_manifest = request(
+            base,
+            "POST",
+            "/api/export/manifest",
+            {"doc_ids": [], "node_ids": [999999]},
+        )
+        check("导出不存在的文件夹返回 400", status == 400, invalid_manifest)
+        status, no_open_export = request(
+            base,
+            "POST",
+            "/api/export/directory",
+            {"doc_ids": [doc1["doc"]["id"]], "node_ids": []},
+        )
+        check(
+            "--no-open 模式不打开系统目录选择器",
+            status == 400 and "no-open" in str(no_open_export),
+            no_open_export,
         )
 
         # ---------------------------------------------------- 新建文档 / Markdown 预览

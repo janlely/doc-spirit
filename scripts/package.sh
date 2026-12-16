@@ -13,7 +13,7 @@ STAGE="$(mktemp -d "${TMPDIR:-/tmp}/doc-spirit-pkg.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 DEST="$STAGE/$NAME"
 mkdir -p "$DEST"
-for item in cipher.py mathrender.py newdoc.py preview.py search.py store.py server.py dep_check.py config.py \
+for item in cipher.py exporter.py mathrender.py newdoc.py preview.py search.py store.py server.py dep_check.py config.py \
     run.sh README.md tests web templates; do
     cp -R "$ROOT/$item" "$DEST/"
 done

@@ -111,6 +111,44 @@ function toast(message, isError) {
   toast._timer = setTimeout(() => { el.className = 'toast'; }, 4200);
 }
 
+let exportStatusTimer = null;
+
+function setExportStatus(message, kind) {
+  const box = $('#exportStatus');
+  const text = $('#exportStatusText');
+  if (!box || !text) return;
+  box.classList.remove('hidden', 'error', 'done');
+  if (kind === 'error') box.classList.add('error');
+  else if (kind === 'done') box.classList.add('done');
+  text.textContent = message;
+  text.title = message;
+  clearTimeout(exportStatusTimer);
+  if (kind === 'done' || kind === 'error') {
+    exportStatusTimer = setTimeout(() => {
+      box.classList.add('hidden');
+    }, 6500);
+  }
+}
+
+function clearExportStatus() {
+  clearTimeout(exportStatusTimer);
+  const box = $('#exportStatus');
+  if (box) box.classList.add('hidden');
+}
+
+function reportExportResult(exported, failures) {
+  if (failures && failures.length) {
+    const preview = failures.slice(0, 2).join('；');
+    setExportStatus(
+      '导出完成：成功 ' + exported + ' 项，失败 ' + failures.length + ' 项：' +
+        preview + (failures.length > 2 ? '…' : ''),
+      'error'
+    );
+  } else {
+    setExportStatus('已导出 ' + exported + ' 项', 'done');
+  }
+}
+
 async function api(path, options) {
   options = options || {};
   const init = { method: options.method || 'GET', headers: {} };
@@ -705,6 +743,9 @@ function renderBatchToolbar(tb) {
   const moveBtn = toolbarButton('移动到…', 'ghost', batchMove);
   moveBtn.id = 'batchMoveBtn';
   tb.appendChild(moveBtn);
+  const exportBtn = toolbarButton('导出', 'ghost', batchExport);
+  exportBtn.id = 'batchExportBtn';
+  tb.appendChild(exportBtn);
   const deleteBtn = toolbarButton('删除所选', 'danger-ghost', batchDelete);
   deleteBtn.id = 'batchDeleteBtn';
   tb.appendChild(deleteBtn);
@@ -924,6 +965,8 @@ function updateBatchToolbar() {
   }
   const moveBtn = $('#batchMoveBtn');
   if (moveBtn) moveBtn.disabled = count === 0;
+  const exportBtn = $('#batchExportBtn');
+  if (exportBtn) exportBtn.disabled = count === 0;
   const deleteBtn = $('#batchDeleteBtn');
   if (deleteBtn) deleteBtn.disabled = count === 0;
   renderBatchTray();
@@ -1039,6 +1082,143 @@ function reportBatchResult(action, success, failures) {
     preview + (failures.length > 3 ? '…' : ''),
     true
   );
+}
+
+function canUseDirectoryPicker() {
+  return typeof window.showDirectoryPicker === 'function' && window.isSecureContext;
+}
+
+async function chooseExportDirectory() {
+  try {
+    return await window.showDirectoryPicker({ mode: 'readwrite', id: 'docspirit-export' });
+  } catch (err) {
+    if (err && err.name === 'AbortError') return null;
+    throw err;
+  }
+}
+
+async function exportDirectoryHandle(root, parts) {
+  let dir = root;
+  for (const part of parts) {
+    dir = await dir.getDirectoryHandle(part, { create: true });
+  }
+  return dir;
+}
+
+async function writeExportResponse(root, file, response) {
+  const parts = (file.path && file.path.length) ? file.path : [file.name || 'document'];
+  const dir = await exportDirectoryHandle(root, parts.slice(0, -1));
+  const handle = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+  const writable = await handle.createWritable();
+  try {
+    if (response.body && response.body.getReader) {
+      const reader = response.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        await writable.write(value);
+      }
+    } else {
+      await writable.write(await response.blob());
+    }
+    await writable.close();
+  } catch (err) {
+    try { await writable.abort(); } catch (ignore) { /* ignore */ }
+    throw err;
+  }
+}
+
+async function exportError(response) {
+  if (response.status === 401) showGate('unlock');
+  let message = 'HTTP ' + response.status;
+  try {
+    const data = await response.json();
+    if (data && data.error) message = data.error;
+  } catch (err) { /* ignore */ }
+  return new Error(message);
+}
+
+async function exportManifestWithPicker(root, files) {
+  let exported = 0;
+  const failures = [];
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index];
+    setExportStatus(
+      '正在导出 ' + (index + 1) + '/' + files.length + '：' + file.name,
+      'active'
+    );
+    try {
+      const response = await fetch('/api/docs/' + file.doc_id + '/export');
+      if (!response.ok) throw await exportError(response);
+      await writeExportResponse(root, file, response);
+      exported += 1;
+    } catch (err) {
+      failures.push(file.name + '：' + err.message);
+    }
+  }
+  reportExportResult(exported, failures);
+}
+
+async function runExport(docIds, nodeIds) {
+  const body = {
+    doc_ids: docIds || [],
+    node_ids: nodeIds || [],
+  };
+  setExportStatus('准备导出…', 'active');
+  if (canUseDirectoryPicker()) {
+    let root;
+    try {
+      root = await chooseExportDirectory();
+    } catch (err) {
+      setExportStatus('导出失败：' + err.message, 'error');
+      return;
+    }
+    if (!root) {
+      clearExportStatus();
+      return;
+    }
+    let manifest;
+    try {
+      manifest = await api('/api/export/manifest', { method: 'POST', body });
+    } catch (err) {
+      setExportStatus('导出失败：' + err.message, 'error');
+      return;
+    }
+    if (!manifest.files || !manifest.files.length) {
+      setExportStatus('没有可导出的文档', 'error');
+      return;
+    }
+    await exportManifestWithPicker(root, manifest.files);
+    return;
+  }
+
+  // Firefox / Safari / 非安全上下文：由服务器弹出原生目录选择器并写入。
+  setExportStatus('请选择导出目录…', 'active');
+  try {
+    const result = await api('/api/export/directory', { method: 'POST', body });
+    if (result.canceled) {
+      clearExportStatus();
+      return;
+    }
+    reportExportResult(result.exported || 0, result.errors || []);
+  } catch (err) {
+    setExportStatus('导出失败：' + err.message, 'error');
+  }
+}
+
+async function exportDoc(doc) {
+  await runExport([doc.id], []);
+}
+
+async function batchExport() {
+  const items = [...state.batchSelection.values()];
+  if (!items.length) {
+    setExportStatus('请先选择要导出的项目', 'error');
+    return;
+  }
+  const docIds = items.filter((item) => item.type === 'doc').map((item) => item.id);
+  const nodeIds = items.filter((item) => item.type === 'node').map((item) => item.id);
+  await runExport(docIds, nodeIds);
 }
 
 async function batchMove() {
@@ -1269,6 +1449,19 @@ function docActionButtons(doc) {
   return wrap;
 }
 
+function docMenuButton(doc) {
+  const more = document.createElement('button');
+  more.type = 'button';
+  more.className = 'icon-btn';
+  more.textContent = '⋯';
+  more.title = '更多操作';
+  more.addEventListener('click', (event) => {
+    event.stopPropagation();
+    openDocMenu(doc, event);
+  });
+  return more;
+}
+
 function docRow(doc) {
   const row = document.createElement('div');
   row.className = 'doc-row';
@@ -1288,16 +1481,7 @@ function docRow(doc) {
   main.append(name, meta);
   const actions = document.createElement('div');
   actions.className = 'row-actions';
-  const more = document.createElement('button');
-  more.type = 'button';
-  more.className = 'icon-btn';
-  more.textContent = '⋯';
-  more.title = '更多操作';
-  more.addEventListener('click', (event) => {
-    event.stopPropagation();
-    openDocMenu(doc, event);
-  });
-  actions.appendChild(more);
+  actions.appendChild(docMenuButton(doc));
   row.append(icon, main, docActionButtons(doc), actions);
   if (state.batchMode) addBatchCheck(row, 'doc', doc);
   row.addEventListener('click', (event) => {
@@ -1395,6 +1579,7 @@ function openDocMenu(doc, event) {
   items.push({ sep: true });
   items.push({ label: '重命名', action: () => renameDoc(doc.id, doc.name) });
   items.push({ label: '移动到…', action: () => moveDoc(doc.id) });
+  items.push({ label: '导出到…', action: () => exportDoc(doc) });
   items.push({ sep: true });
   items.push({ label: '删除文档', danger: true, action: () => deleteDoc(doc.id, doc.name) });
   showContextMenu(event, items);
@@ -1623,6 +1808,7 @@ function renderSearch(query, results) {
     path.appendChild(pathBtn);
     const resultActions = docActionButtons(result);
     resultActions.classList.add('result-actions');
+    resultActions.appendChild(docMenuButton(result));
     if (state.showSearchScore) {
       const score = document.createElement('div');
       score.className = 'score';

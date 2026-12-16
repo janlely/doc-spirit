@@ -36,6 +36,7 @@ except ImportError:  # Python 3.6
         allow_reuse_address = True
 
 from cipher import CipherError, VERIFY_TOKEN, default_provider, get_provider
+from exporter import build_manifest, export_manifest
 from newdoc import is_creatable_extension, new_document_bytes
 from preview import (
     PreviewError, render_docx, render_markdown, render_pptx, render_text,
@@ -46,7 +47,7 @@ from search import SearchEngine, normalize_search_method
 from store import IMAGE_EXTENSIONS, SourceChangedError, Store
 
 APP_NAME = "Doc Spirit"
-APP_VERSION = "0.9.14"
+APP_VERSION = "0.9.16"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
 
@@ -56,6 +57,7 @@ API_DOC_OPEN = re.compile(r"^/api/docs/(\d+)/open$")
 API_DOC_PREVIEW = re.compile(r"^/api/docs/(\d+)/preview$")
 API_DOC_TEXT = re.compile(r"^/api/docs/(\d+)/text$")
 API_DOC_PDF = re.compile(r"^/api/docs/(\d+)/pdf$")
+API_DOC_EXPORT = re.compile(r"^/api/docs/(\d+)/export$")
 API_DOC_IMAGE = re.compile(r"^/api/docs/(\d+)/image$")
 API_MARKDOWN_RENDER = re.compile(r"^/api/markdown/render$")
 API_ASSET = re.compile(r"^/api/assets/([0-9a-f]{64})$")
@@ -1139,6 +1141,140 @@ class App:
         self.touch()
         return {"ok": True, "html": html}
 
+    # ------------------------------------------------------------ 导出
+    def build_export_manifest(self, payload):
+        self._current_key()
+        doc_ids = payload.get("doc_ids") or []
+        node_ids = payload.get("node_ids") or []
+        if not isinstance(doc_ids, list) or not isinstance(node_ids, list):
+            raise ApiError("导出参数无效")
+        try:
+            return build_manifest(self.store, doc_ids=doc_ids, node_ids=node_ids)
+        except ValueError as exc:
+            raise ApiError(str(exc))
+
+    def prepare_doc_export(self, doc_id):
+        key = self._current_key()
+        row = self.store.get_doc(doc_id)
+        if not row:
+            raise ApiError("文档不存在", 404)
+        name = os.path.basename(row["name"]) or "document"
+        source = os.path.join(self.store.vault, row["vault_name"])
+        if not os.path.isfile(source):
+            raise ApiError("文档文件缺失", 404)
+        if self.store.is_plain_image(row["ext"], row["vault_name"]):
+            return {
+                "path": source,
+                "name": name,
+                "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
+                "temp_dir": None,
+            }
+        temp_dir = tempfile.mkdtemp(prefix="docspirit-export-")
+        try:
+            os.chmod(temp_dir, 0o700)
+        except OSError:
+            pass
+        temp_path = os.path.join(temp_dir, name)
+        try:
+            self.provider.decrypt_stream(source, temp_path, key)
+            try:
+                os.chmod(temp_path, 0o600)
+            except OSError:
+                pass
+        except CipherError:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise ApiError("解密失败：密码错误或文件已损坏")
+        except Exception:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+        return {
+            "path": temp_path,
+            "name": name,
+            "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
+            "temp_dir": temp_dir,
+        }
+
+    @staticmethod
+    def cleanup_export(info):
+        if info.get("temp_dir"):
+            shutil.rmtree(info["temp_dir"], ignore_errors=True)
+
+    def export_to_directory(self, payload):
+        key = self._current_key()
+        manifest = self.build_export_manifest(payload)
+        if not manifest["files"]:
+            raise ApiError("没有可导出的文档")
+        target = self._choose_directory()
+        if not target:
+            return {"ok": True, "canceled": True}
+        result = export_manifest(self.store, manifest, target, self.provider, key)
+        self.touch()
+        result["ok"] = True
+        return result
+
+    def _choose_directory(self):
+        if self.no_open:
+            raise ApiError("当前以 --no-open 模式运行，无法打开系统目录选择器")
+        prompt = "选择 Doc Spirit 导出目录"
+        if sys.platform == "darwin":
+            script = 'POSIX path of (choose folder with prompt "%s")' % prompt
+            try:
+                proc = subprocess.run(
+                    ["osascript", "-e", script],
+                    capture_output=True, text=True, timeout=600,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ApiError("无法打开目录选择器：%s" % exc)
+            if proc.returncode != 0:
+                if "User canceled" in proc.stderr or proc.returncode == 1:
+                    return None
+                raise ApiError("目录选择失败：%s" % proc.stderr.strip())
+            return proc.stdout.strip() or None
+        if os.name == "nt":
+            script = (
+                "Add-Type -AssemblyName System.Windows.Forms;"
+                "$d=New-Object System.Windows.Forms.FolderBrowserDialog;"
+                "$d.Description='%s';"
+                "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) "
+                "{ Write-Output $d.SelectedPath }" % prompt
+            )
+            try:
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-STA", "-Command", script],
+                    capture_output=True, text=True, timeout=600,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ApiError("无法打开目录选择器：%s" % exc)
+            return proc.stdout.strip() or None
+        # Linux: preferentially use a desktop-native picker.
+        commands = [
+            ["zenity", "--file-selection", "--directory", "--title=" + prompt],
+            ["kdialog", "--title", prompt, "--getexistingdirectory", os.path.expanduser("~")],
+        ]
+        last_error = None
+        for command in commands:
+            try:
+                proc = subprocess.run(
+                    command, capture_output=True, text=True, timeout=600
+                )
+            except FileNotFoundError as exc:
+                last_error = exc
+                continue
+            except subprocess.TimeoutExpired as exc:
+                raise ApiError("等待导出目录选择超时：%s" % exc)
+            except OSError as exc:
+                last_error = exc
+                continue
+            if proc.returncode == 0:
+                return proc.stdout.strip() or None
+            if proc.returncode == 1:
+                if not proc.stderr.strip():
+                    return None
+                last_error = RuntimeError(proc.stderr.strip())
+                continue
+            last_error = RuntimeError(proc.stderr.strip() or "目录选择失败")
+        raise ApiError("无法打开目录选择器：%s" % (last_error or "未找到 zenity / kdialog"))
+
 
     @staticmethod
     def _launch(path):
@@ -1289,7 +1425,7 @@ def _static_path(url_path):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DocSpirit/0.9.14"
+    server_version = "DocSpirit/0.9.16"
 
     def log_message(self, fmt, *args):
         if args and str(args[0]).startswith(("4", "5")):
@@ -1324,6 +1460,23 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def _send_file(self, code, path, content_type, download_name=None):
+        size = os.path.getsize(path)
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if download_name:
+            self.send_header(
+                "Content-Disposition",
+                "attachment; filename*=UTF-8''%s" % quote(download_name),
+            )
+        self.end_headers()
+        if self.command != "HEAD":
+            with open(path, "rb") as handle:
+                shutil.copyfileobj(handle, self.wfile, 1024 * 1024)
 
     def _json(self, code, payload):
         self._send(code, json.dumps(payload, ensure_ascii=False))
@@ -1477,6 +1630,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, app.render_markdown_text(payload))
             return
 
+        if method == "POST" and path == "/api/export/manifest":
+            payload = self._read_json()
+            self._json(200, app.build_export_manifest(payload))
+            return
+
+        if method == "POST" and path == "/api/export/directory":
+            payload = self._read_json()
+            self._json(200, app.export_to_directory(payload))
+            return
+
         if method == "POST" and path == "/api/docs":
             payload = self._read_json()
             try:
@@ -1597,6 +1760,15 @@ class Handler(BaseHTTPRequestHandler):
             name, data = app.preview_pdf(int(match.group(1)))
             disposition = "inline; filename*=UTF-8''%s" % quote(name or "document.pdf")
             self._send(200, data, "application/pdf", {"Content-Disposition": disposition})
+            return
+
+        match = API_DOC_EXPORT.match(path)
+        if method == "GET" and match:
+            info = app.prepare_doc_export(int(match.group(1)))
+            try:
+                self._send_file(200, info["path"], info["mime"], info["name"])
+            finally:
+                app.cleanup_export(info)
             return
 
         match = API_DOC_IMAGE.match(path)

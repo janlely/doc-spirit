@@ -701,6 +701,40 @@ class Store:
         with self.lock:
             return self.conn.execute("SELECT * FROM docs WHERE id=?", (doc_id,)).fetchone()
 
+    def get_docs(self, doc_ids):
+        ids = sorted({int(doc_id) for doc_id in (doc_ids or []) if int(doc_id) > 0})
+        if not ids:
+            return []
+        rows = []
+        with self.lock:
+            for chunk in _chunks(ids):
+                marks = ",".join("?" * len(chunk))
+                rows.extend(
+                    self.conn.execute(
+                        "SELECT id, node_id, name, ext, size, created_at, vault_name "
+                        "FROM docs WHERE id IN (%s)" % marks,
+                        tuple(chunk),
+                    ).fetchall()
+                )
+        return rows
+
+    def docs_in_nodes(self, node_ids):
+        ids = sorted({int(node_id) for node_id in (node_ids or []) if int(node_id) > 0})
+        if not ids:
+            return []
+        rows = []
+        with self.lock:
+            for chunk in _chunks(ids):
+                marks = ",".join("?" * len(chunk))
+                rows.extend(
+                    self.conn.execute(
+                        "SELECT id, node_id, name, ext, size, created_at, vault_name "
+                        "FROM docs WHERE node_id IN (%s)" % marks,
+                        tuple(chunk),
+                    ).fetchall()
+                )
+        return rows
+
     def _insert_doc_locked(self, name, node_id, size, vault_name):
         ext = os.path.splitext(name)[1].lower()
         cursor = self.conn.execute(

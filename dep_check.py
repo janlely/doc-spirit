@@ -35,6 +35,7 @@ import zipfile
 
 REQUIRED_FILES = [
     "cipher.py",
+    "exporter.py",
     "mathrender.py",
     "newdoc.py",
     "preview.py",
@@ -49,7 +50,7 @@ REQUIRED_FILES = [
     "templates/blank.xlsx",
     "templates/blank.pptx",
 ]
-LOCAL_MODULES = ["cipher", "mathrender", "newdoc", "preview", "search", "store", "server"]
+LOCAL_MODULES = ["cipher", "exporter", "mathrender", "newdoc", "preview", "search", "store", "server"]
 STDLIB_MODULES = [
     "http.server",
     "sqlite3",
@@ -293,7 +294,7 @@ def check_cipher():
 
 
 def check_store_search():
-    section("[7] 数据层 / 搜索 / txt / docx / xlsx / pptx / Markdown / 图片预览 / 图片资源")
+    section("[7] 数据层 / 搜索 / txt / docx / xlsx / pptx / Markdown / 图片预览 / 图片资源 / 导出")
     data_dir = tempfile.mkdtemp(prefix="dsp-dep-data-")
     src_dir = tempfile.mkdtemp(prefix="dsp-dep-sample-")
     store = None
@@ -404,6 +405,19 @@ def check_store_search():
             ok("Markdown 图片资源拒绝非图片内容")
         else:
             fail("Markdown 图片资源未拒绝非图片内容")
+        from exporter import build_manifest, export_manifest
+        export_target = tempfile.mkdtemp(prefix="dsp-dep-export-")
+        manifest = build_manifest(store, doc_ids=[doc["id"]])
+        export_result = export_manifest(
+            store, manifest, export_target, provider, key
+        )
+        exported_path = os.path.join(export_target, sample_name)
+        if (export_result["exported"] == 1
+                and os.path.isfile(exported_path)
+                and open(exported_path, "rb").read() == sample_data):
+            ok("文档导出清单与解密写入正常")
+        else:
+            fail("文档导出异常：%s" % export_result)
         math_html = render_math(r"\frac{a}{b}")
         if "math-frac" in math_html:
             ok("LaTeX 公式渲染正常")
