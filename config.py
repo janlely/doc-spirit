@@ -35,9 +35,11 @@ WATCH_DIRS = [
 ]
 """
 
+from pathlib import Path
+
 WATCH_DIRS = [
     # 在这里配置监控目录，例如：
-    "/Users/jinjunjie/Documents/doc-spirit/waiting",
+    f"{Path.home()}/doc-spirit/Downloads",
     # "/home/user/incoming",
 ]
 
