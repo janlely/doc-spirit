@@ -9,6 +9,9 @@ FTS 召回的结果额外加 0.03 作为排序优先权重。模糊相似度会�
 FUZZ：参考 fzf 的子序列匹配，直接扫描文件名。查询字符必须按顺序出现，
 连续命中和文件名开头命中会加分；不做错字替换，因此“建设方案”不会命中
 缺少“建”字的“设计方案”，但会命中“建设实施方案”。
+
+两种方法都支持 scope_node_id：传入当前层级时，只在当前层级及其全部子层级
+中检索；根层级或不传时检索全部文档。
 """
 
 import difflib
@@ -137,19 +140,24 @@ class SearchEngine:
         self.store = store
         self.method = normalize_search_method(method)
 
-    def search(self, query, limit=50, exclude_node_ids=None):
+    def search(self, query, limit=50, exclude_node_ids=None, scope_node_id=None):
         text = (query or "").strip()
         if not text:
-            return {"query": text, "results": []}
+            return {"query": text, "results": [], "scope_node_id": scope_node_id or 0}
         terms = [term for term in text.split() if term]
         if not terms:
-            return {"query": text, "results": []}
+            return {"query": text, "results": [], "scope_node_id": scope_node_id or 0}
 
+        scope = None
+        if scope_node_id:
+            scope = self.store.descendant_node_ids([scope_node_id])
         excluded = self.store.descendant_node_ids(exclude_node_ids or [])
         if self.method == "FUZZ":
-            scored = self._fuzz_search(terms, limit, excluded)
+            scored = self._fuzz_search(terms, limit, excluded, scope_node_id, scope)
         else:
-            scored = self._recall_sort_search(text, terms, limit, excluded)
+            scored = self._recall_sort_search(
+                text, terms, limit, excluded, scope_node_id, scope
+            )
 
         node_ids = [row["node_id"] for _, row in scored]
         paths = self.store.node_paths(node_ids)
@@ -169,26 +177,40 @@ class SearchEngine:
                     "score": int(round(min(score, 1.0) * 100)),
                 }
             )
-        return {"query": text, "results": results}
+        return {
+            "query": text,
+            "scope_node_id": scope_node_id or 0,
+            "results": results,
+        }
 
-    def _recall_sort_search(self, text, terms, limit, excluded=None):
+    def _recall_sort_search(
+        self, text, terms, limit, excluded=None, scope_node_id=None, scope=None
+    ):
         excluded = excluded or set()
 
         def visible(rows):
-            if not excluded:
-                return rows
-            return [row for row in rows if row["node_id"] not in excluded]
+            if scope is not None:
+                rows = [row for row in rows if row["node_id"] in scope]
+            if excluded:
+                rows = [row for row in rows if row["node_id"] not in excluded]
+            return rows
 
         rows = []
         if all(len(term) >= 3 for term in terms):
             match = " AND ".join(
                 '"' + term.replace('"', '""') + '"' for term in terms
             )
-            rows = visible(self.store.fts_candidates(match))
+            rows = visible(
+                self.store.fts_candidates(match, scope_node_id=scope_node_id)
+            )
         if not rows:
-            rows = visible(self.store.like_candidates(terms))
+            rows = visible(
+                self.store.like_candidates(terms, scope_node_id=scope_node_id)
+            )
         if not rows:
-            rows = visible(self._fuzzy_recall(terms))
+            rows = visible(
+                self._fuzzy_recall(terms, scope_node_id=scope_node_id)
+            )
 
         scored = []
         for row in rows:
@@ -198,10 +220,14 @@ class SearchEngine:
         scored.sort(key=lambda item: item[0], reverse=True)
         return scored[:limit]
 
-    def _fuzz_search(self, terms, limit, excluded=None):
+    def _fuzz_search(
+        self, terms, limit, excluded=None, scope_node_id=None, scope=None
+    ):
         lower_terms = [term.lower() for term in terms]
         scored = []
-        for row in self.store.iter_docs():
+        for row in self.store.iter_docs(scope_node_id=scope_node_id):
+            if scope is not None and row["node_id"] not in scope:
+                continue
             if excluded and row["node_id"] in excluded:
                 continue
             name = row["name"].lower()
@@ -216,8 +242,8 @@ class SearchEngine:
         scored.sort(key=lambda item: (-item[0], item[1]["name"].lower()))
         return scored[:limit]
 
-    def _fuzzy_recall(self, terms):
-        rows = self.store.sample_docs(limit=20000)
+    def _fuzzy_recall(self, terms, scope_node_id=None):
+        rows = self.store.sample_docs(limit=20000, scope_node_id=scope_node_id)
         if len(rows) > 20000:
             return []
         lower_terms = [term.lower() for term in terms]

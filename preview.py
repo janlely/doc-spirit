@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""docx / xlsx / pptx 页面内预览：仅用标准库把 Office Open XML 转成安全 HTML。
+"""txt / docx / xlsx / pptx / Markdown 页面内预览：仅用标准库生成安全 HTML。
 
+txt 保留空白并整体转义；
 docx 提取正文段落、粗斜体、换行、简单表格和标题层级，图片标记为占位；
 xlsx 读取共享字符串、工作表、基础数字/日期格式并渲染为表格；
-pptx 读取幻灯片、文本、表格和常见位图，并按页渲染为 HTML 卡片。
+pptx 读取幻灯片、文本、表格和常见位图，并按页渲染为 HTML 卡片；
+Markdown 使用标准库实现的常用语法子集渲染，并提供轻量 LaTeX 数学公式。
 所有文本均经过 HTML 转义，不执行文档中的任何内容。
 """
 
@@ -15,6 +17,8 @@ import re
 import zipfile
 import xml.etree.ElementTree as ET
 from html import escape
+
+from mathrender import render_math
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -863,3 +867,257 @@ def _pptx_table(table, image_state, state):
     if len(rows) > MAX_PPTX_TABLE_ROWS:
         html.append('<div class="pptx-note">表格过长，仅显示前 %d 行。</div>' % MAX_PPTX_TABLE_ROWS)
     return "".join(html)
+
+
+# ---------------------------------------------------------------- Markdown
+MAX_MARKDOWN_BYTES = 5 * 1024 * 1024
+MAX_TEXT_PREVIEW_BYTES = 5 * 1024 * 1024
+MAX_MARKDOWN_LINES = 20000
+MD_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
+MD_UL_RE = re.compile(r"^\s{0,3}[-*+]\s+(.*)$")
+MD_OL_RE = re.compile(r"^\s{0,3}\d+[.)]\s+(.*)$")
+MD_HR_RE = re.compile(r"^\s{0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
+MD_FENCE_RE = re.compile(r"^\s{0,3}(```+|~~~+)\s*(.*)$")
+MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+
+def _decode_text(data):
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _markdown_safe_url(url):
+    value = (url or "").strip()
+    lower = value.lower()
+    if lower.startswith(("http://", "https://", "mailto:", "#", "/", "./", "../")):
+        return value
+    # 相对路径和锚点可以保留；显式协议只允许白名单。
+    if ":" not in value.split("/", 1)[0]:
+        return value
+    return None
+
+
+def _markdown_inline(text):
+    text = text.replace("\x00", "")
+    tokens = []
+
+    def stash(html):
+        tokens.append(html)
+        return "\x00%d\x00" % (len(tokens) - 1)
+
+    def code_replacement(match):
+        return stash("<code>%s</code>" % escape(match.group(1)))
+
+    # 代码和公式先替换成占位符，避免后续 Markdown 标记或 HTML 转义破坏它们。
+    text = re.sub(r"`([^`\n]+)`", code_replacement, text)
+
+    def math_replacement(match):
+        try:
+            return stash(render_math(match.group(1)))
+        except Exception:
+            return stash(escape(match.group(0)))
+
+    text = re.sub(r"\$\$(.+?)\$\$", math_replacement, text)
+    text = re.sub(r"(?<!\\)\$(?!\$)([^$\n]+?)(?<!\\)\$", math_replacement, text)
+    text = re.sub(r"\\\((.+?)\\\)", math_replacement, text)
+    text = escape(text)
+    text = text.replace("\\$", "$")
+
+    def image_replacement(match):
+        alt = match.group(1).strip() or "图片"
+        url = _markdown_safe_url(match.group(2).strip())
+        if not url or not (
+            url.startswith("/api/")
+            or url.startswith(("http://", "https://"))
+        ):
+            return '<span class="md-image">[图片：%s]</span>' % alt
+        return '<img class="md-image" src="%s" alt="%s" loading="lazy">' % (url, alt)
+
+    text = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", image_replacement, text)
+
+    def link_replacement(match):
+        label = match.group(1)
+        url = _markdown_safe_url(match.group(2))
+        if not url:
+            return label
+        # url 来自已经整体 HTML 转义过的文本，这里不能再次转义，否则
+        # 查询参数中的 & 会变成 &amp;amp;。
+        return '<a href="%s" target="_blank" rel="noopener noreferrer">%s</a>' % (
+            url, label
+        )
+
+    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", link_replacement, text)
+    text = re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", text)
+    text = re.sub(r"__([^_\n]+)__", r"<strong>\1</strong>", text)
+    text = re.sub(r"~~([^~\n]+)~~", r"<del>\1</del>", text)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", text)
+    text = re.sub(r"(?<!_)_([^_\n]+)_(?!_)", r"<em>\1</em>", text)
+
+    def restore_token(match):
+        index = int(match.group(1))
+        if 0 <= index < len(tokens):
+            return tokens[index]
+        return ""
+
+    return re.sub(r"\x00(\d+)\x00", restore_token, text)
+
+
+def _markdown_is_block_start(line):
+    stripped = line.strip()
+    return bool(
+        not stripped
+        or stripped.startswith(("$$", "\\["))
+        or MD_HEADING_RE.match(line)
+        or MD_UL_RE.match(line)
+        or MD_OL_RE.match(line)
+        or MD_HR_RE.match(line)
+        or MD_FENCE_RE.match(line)
+        or line.lstrip().startswith(">")
+    )
+
+
+def _consume_math_block(lines, index):
+    stripped = lines[index].strip()
+    if stripped.startswith("$$"):
+        opener, closer = "$$", "$$"
+    else:
+        opener, closer = "\\[", "\\]"
+    content = stripped[len(opener):]
+    index += 1
+    if content.rstrip().endswith(closer):
+        return content.rstrip()[: -len(closer)], index
+    parts = [content] if content.strip() else []
+    while index < len(lines):
+        candidate = lines[index].strip()
+        if candidate.endswith(closer):
+            before = candidate[: -len(closer)]
+            if before.strip():
+                parts.append(before)
+            index += 1
+            return "\n".join(parts), index
+        parts.append(lines[index])
+        index += 1
+    return "\n".join(parts), index
+
+
+def render_markdown(data):
+    """把 Markdown 字节流渲染为安全的 HTML 片段（标准库实现）。"""
+    if len(data) > MAX_MARKDOWN_BYTES:
+        raise PreviewError("Markdown 文件过大，暂不支持页面内预览")
+    text = _decode_text(data).replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if len(lines) > MAX_MARKDOWN_LINES:
+        lines = lines[:MAX_MARKDOWN_LINES]
+    html = ['<div class="markdown-body">']
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            index += 1
+            continue
+        stripped = line.strip()
+        if stripped.startswith("$$") or stripped.startswith("\\["):
+            expression, index = _consume_math_block(lines, index)
+            html.append(render_math(expression, display=True))
+            continue
+        fence = MD_FENCE_RE.match(line)
+        if fence:
+            marker = fence.group(1)
+            language = fence.group(2).strip()
+            code_lines = []
+            index += 1
+            while index < len(lines) and not lines[index].strip().startswith(marker):
+                code_lines.append(lines[index])
+                index += 1
+            if index < len(lines):
+                index += 1
+            code_class = ' class="language-%s"' % escape(language, quote=True) if language else ""
+            html.append("<pre><code%s>%s</code></pre>" % (
+                code_class, escape("\n".join(code_lines))
+            ))
+            continue
+        heading = MD_HEADING_RE.match(line)
+        if heading:
+            level = len(heading.group(1))
+            html.append("<h%d>%s</h%d>" % (level, _markdown_inline(heading.group(2)), level))
+            index += 1
+            continue
+        if MD_HR_RE.match(line):
+            html.append("<hr>")
+            index += 1
+            continue
+        if line.lstrip().startswith(">"):
+            quote_lines = []
+            while index < len(lines) and lines[index].lstrip().startswith(">"):
+                quote_lines.append(re.sub(r"^\s*>\s?", "", lines[index]))
+                index += 1
+            html.append("<blockquote>%s</blockquote>" % "<br>".join(
+                _markdown_inline(item) for item in quote_lines
+            ))
+            continue
+        unordered = MD_UL_RE.match(line)
+        if unordered:
+            items = []
+            while index < len(lines) and MD_UL_RE.match(lines[index]):
+                items.append(MD_UL_RE.match(lines[index]).group(1))
+                index += 1
+            html.append("<ul>%s</ul>" % "".join(
+                "<li>%s</li>" % _markdown_inline(item) for item in items
+            ))
+            continue
+        ordered = MD_OL_RE.match(line)
+        if ordered:
+            items = []
+            while index < len(lines) and MD_OL_RE.match(lines[index]):
+                items.append(MD_OL_RE.match(lines[index]).group(1))
+                index += 1
+            html.append("<ol>%s</ol>" % "".join(
+                "<li>%s</li>" % _markdown_inline(item) for item in items
+            ))
+            continue
+        if "|" in line and index + 1 < len(lines) and MD_TABLE_SEP_RE.match(lines[index + 1]):
+            headers = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            index += 2
+            rows = []
+            while index < len(lines) and "|" in lines[index] and lines[index].strip():
+                rows.append([cell.strip() for cell in lines[index].strip().strip("|").split("|")])
+                index += 1
+            table = ['<div class="md-table-wrap"><table class="md-table"><thead><tr>']
+            table.extend("<th>%s</th>" % _markdown_inline(cell) for cell in headers)
+            table.append("</tr></thead><tbody>")
+            for row in rows:
+                table.append("<tr>")
+                table.extend("<td>%s</td>" % _markdown_inline(cell) for cell in row)
+                table.append("</tr>")
+            table.append("</tbody></table></div>")
+            html.append("".join(table))
+            continue
+
+        paragraph = [line]
+        index += 1
+        while index < len(lines) and not _markdown_is_block_start(lines[index]):
+            paragraph.append(lines[index])
+            index += 1
+        html.append("<p>%s</p>" % "<br>".join(
+            _markdown_inline(item) for item in paragraph
+        ))
+
+    if len(html) == 1:
+        html.append('<p class="preview-note">空文档</p>')
+    html.append("</div>")
+    return "".join(html)
+
+
+def render_text(data):
+    """把纯文本渲染为保留空白的 HTML；所有内容均转义。"""
+    if len(data) > MAX_TEXT_PREVIEW_BYTES:
+        raise PreviewError("文本文件过大，暂不支持页面内预览")
+    text = _decode_text(data).replace("\x00", "\ufffd")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return '<pre class="plain-text-view empty">空文档</pre>'
+    return '<pre class="plain-text-view">%s</pre>' % escape(text)

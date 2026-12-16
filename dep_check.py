@@ -35,6 +35,8 @@ import zipfile
 
 REQUIRED_FILES = [
     "cipher.py",
+    "mathrender.py",
+    "newdoc.py",
     "preview.py",
     "search.py",
     "store.py",
@@ -43,8 +45,11 @@ REQUIRED_FILES = [
     "web/index.html",
     "web/style.css",
     "web/app.js",
+    "templates/blank.docx",
+    "templates/blank.xlsx",
+    "templates/blank.pptx",
 ]
-LOCAL_MODULES = ["cipher", "preview", "search", "store", "server"]
+LOCAL_MODULES = ["cipher", "mathrender", "newdoc", "preview", "search", "store", "server"]
 STDLIB_MODULES = [
     "http.server",
     "sqlite3",
@@ -288,7 +293,7 @@ def check_cipher():
 
 
 def check_store_search():
-    section("[7] 数据层 / 搜索 / docx / xlsx / pptx 预览")
+    section("[7] 数据层 / 搜索 / txt / docx / xlsx / pptx / Markdown / 图片预览 / 图片资源")
     data_dir = tempfile.mkdtemp(prefix="dsp-dep-data-")
     src_dir = tempfile.mkdtemp(prefix="dsp-dep-sample-")
     store = None
@@ -296,7 +301,9 @@ def check_store_search():
         from store import Store
         from search import SearchEngine
         import cipher
+        import newdoc
         import preview
+        from mathrender import render_math
 
         store = Store(data_dir)
         ok("Store 初始化正常，索引模式: %s" % store.fts_mode)
@@ -326,6 +333,19 @@ def check_store_search():
             ok("FUZZ 子序列搜索正常")
         else:
             fail("FUZZ 子序列搜索未命中")
+        scope_node = store.create_node(None, "搜索范围")
+        scoped_data = "范围自检".encode("utf-8")
+        store.import_upload(
+            io.BytesIO(scoped_data), "范围内文档.txt", scope_node["id"], "",
+            provider, key, len(scoped_data),
+        )
+        results = SearchEngine(store).search(
+            "范围内", scope_node_id=scope_node["id"]
+        )["results"]
+        if [item["name"] for item in results] == ["范围内文档.txt"]:
+            ok("当前目录及子目录范围搜索正常")
+        else:
+            fail("当前目录范围搜索异常：%s" % results)
 
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as archive:
@@ -340,6 +360,61 @@ def check_store_search():
             ok("docx 预览渲染正常")
         else:
             fail("docx 预览渲染结果异常")
+        markdown_html = preview.render_markdown(
+            "# 标题\n\n**粗体** 和 `<code>`\n\n$E=mc^2$\n".encode("utf-8")
+        )
+        if ("<h1>标题</h1>" in markdown_html and "<strong>粗体</strong>" in markdown_html
+                and "math-inline" in markdown_html):
+            ok("Markdown 预览 / 数学公式渲染正常")
+        else:
+            fail("Markdown 预览渲染结果异常")
+        image_html = preview.render_markdown(
+            "![图片](/api/docs/1/image)".encode("utf-8")
+        )
+        if '<img class="md-image" src="/api/docs/1/image"' in image_html:
+            ok("Markdown 图片渲染正常")
+        else:
+            fail("Markdown 图片渲染结果异常")
+        image_bytes = b"\x89PNG\r\n\x1a\ndep-check-image"
+        image_doc = store.import_upload(
+            io.BytesIO(image_bytes), "自检图片.png", None, "", provider, key, len(image_bytes)
+        )
+        image_row = store.get_doc(image_doc["id"])
+        image_path = os.path.join(store.vault, image_row["vault_name"])
+        if (image_row["vault_name"].startswith("images/")
+                and os.path.isfile(image_path)
+                and open(image_path, "rb").read() == image_bytes):
+            ok("图片明文落盘正常")
+        else:
+            fail("图片未按预期明文落盘")
+        docs_before_assets = store.doc_count()
+        asset_bytes = b"\x89PNG\r\n\x1a\ndep-check-asset"
+        asset1 = store.import_image_asset(io.BytesIO(asset_bytes), len(asset_bytes))
+        asset2 = store.import_image_asset(io.BytesIO(asset_bytes), len(asset_bytes))
+        asset_row = store.get_image_asset(asset1["sha256"])
+        if (asset1["sha256"] == asset2["sha256"] and asset2["dedup"] is True
+                and asset_row and open(asset_row["path"], "rb").read() == asset_bytes
+                and store.doc_count() == docs_before_assets):
+            ok("Markdown 图片资源按 SHA-256 去重且不进入文档目录")
+        else:
+            fail("Markdown 图片资源去重或隔离异常")
+        try:
+            store.import_image_asset(io.BytesIO(b"not an image"), 12)
+        except ValueError:
+            ok("Markdown 图片资源拒绝非图片内容")
+        else:
+            fail("Markdown 图片资源未拒绝非图片内容")
+        math_html = render_math(r"\frac{a}{b}")
+        if "math-frac" in math_html:
+            ok("LaTeX 公式渲染正常")
+        else:
+            fail("LaTeX 公式渲染结果异常")
+        for ext in (".docx", ".xlsx", ".pptx"):
+            data = newdoc.new_document_bytes(ext)
+            if data.startswith(b"PK") and len(data) > 100:
+                ok("新建 %s 模板正常" % ext)
+            else:
+                fail("新建 %s 模板异常" % ext)
 
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as archive:

@@ -275,7 +275,7 @@ $('#lockBtn').addEventListener('click', async () => {
 let modalState = { onClose: null, closable: true };
 
 function openModal(opts) {
-  const { title = '', body = '', footer = [], wide = false, closable = true, onClose = null } = opts;
+  const { title = '', body = '', footer = [], wide = false, xwide = false, closable = true, onClose = null } = opts;
   $('#modalTitle').textContent = title;
   const bodyEl = $('#modalBody');
   bodyEl.innerHTML = '';
@@ -303,6 +303,7 @@ function openModal(opts) {
     footEl.appendChild(btn);
   }
   $('#modalCard').classList.toggle('wide', !!wide);
+  $('#modalCard').classList.toggle('xwide', !!xwide);
   $('#modal').classList.remove('hidden');
   $('#modalClose').classList.toggle('hidden', !closable);
   modalState = { onClose, closable };
@@ -674,6 +675,7 @@ function renderBrowseToolbar(data) {
     return;
   }
   tb.appendChild(toolbarButton('＋ 新建文件夹', 'ghost', () => createFolder(state.node)));
+  tb.appendChild(toolbarButton('＋ 新建文档', 'ghost', openNewDocDialog));
   tb.appendChild(toolbarButton('上传到此层级', 'ghost', () => openUploadDialog()));
   const hasItems = (data.nodes || []).length > 0 || (data.docs || []).length > 0;
   if (hasItems) {
@@ -1259,7 +1261,11 @@ function docActionButtons(doc) {
   if (previewType(doc.name)) {
     wrap.appendChild(rowActionButton('预览', '页面内预览', () => previewDoc(doc.id, doc.name)));
   }
-  wrap.appendChild(rowActionButton('打开', '用系统默认程序打开', () => openWithSystem(doc.id, doc.name)));
+  if (isTextEditable(doc.name)) {
+    wrap.appendChild(rowActionButton('编辑', '在页面中编辑', () => editTextDoc(doc.id, doc.name)));
+  } else {
+    wrap.appendChild(rowActionButton('打开', '用系统默认程序打开', () => openWithSystem(doc.id, doc.name)));
+  }
   return wrap;
 }
 
@@ -1381,7 +1387,11 @@ function openNodeMenu(node, event) {
 function openDocMenu(doc, event) {
   const items = [];
   if (previewType(doc.name)) items.push({ label: '页面内预览', action: () => previewDoc(doc.id, doc.name) });
-  items.push({ label: '用系统程序打开', action: () => openWithSystem(doc.id, doc.name) });
+  if (isTextEditable(doc.name)) {
+    items.push({ label: '在页面中编辑', action: () => editTextDoc(doc.id, doc.name) });
+  } else {
+    items.push({ label: '用系统程序打开', action: () => openWithSystem(doc.id, doc.name) });
+  }
   items.push({ sep: true });
   items.push({ label: '重命名', action: () => renameDoc(doc.id, doc.name) });
   items.push({ label: '移动到…', action: () => moveDoc(doc.id) });
@@ -1531,7 +1541,8 @@ async function doSearch(query) {
   state.mode = 'search';
   state.query = query;
   const excluded = selectedNodeIds();
-  let url = '/api/search?q=' + encodeURIComponent(query) + '&limit=100';
+  let url = '/api/search?q=' + encodeURIComponent(query) + '&limit=100'
+    + '&node_id=' + encodeURIComponent(String(state.node || 0));
   if (excluded.length) url += '&exclude_nodes=' + excluded.join(',');
   try {
     const data = await api(url);
@@ -1549,7 +1560,12 @@ function renderSearch(query, results) {
   wrap.innerHTML = '';
   const title = document.createElement('span');
   title.className = 'search-title';
-  title.textContent = '搜索 “' + query + '” · ' + results.length + ' 条结果';
+  const scopeNames = (state.path || []).map((node) => node.name);
+  const scopeLabel = scopeNames.length
+    ? scopeNames.join(' / ') + ' 及子目录'
+    : '全部文档';
+  title.textContent = '搜索 “' + query + '” · ' + scopeLabel + ' · ' + results.length + ' 条结果';
+  title.title = '搜索范围：' + scopeLabel;
   wrap.appendChild(title);
 
   const tb = $('#toolbar');
@@ -1561,6 +1577,7 @@ function renderSearch(query, results) {
   if (state.batchMode) {
     renderBatchToolbar(tb);
   } else {
+    tb.appendChild(toolbarButton('＋ 新建文档', 'ghost', openNewDocDialog));
     if (results.length) {
       tb.appendChild(toolbarButton('批量操作', 'ghost', enterBatchMode));
     }
@@ -1687,11 +1704,163 @@ function highlight(name, terms) {
   return out + esc(name.slice(pos));
 }
 
+/* ---------------------------------------------------------------- 新建文档 */
+const NEW_DOC_TYPES = [
+  { ext: '.docx', label: 'Word 文档 (.docx)' },
+  { ext: '.pptx', label: 'PowerPoint 演示文稿 (.pptx)' },
+  { ext: '.xlsx', label: 'Excel 工作簿 (.xlsx)' },
+  { ext: '.txt', label: '纯文本 (.txt)' },
+  { ext: '.md', label: 'Markdown (.md)' },
+];
+
+function availableNewDocTypes() {
+  const supported = new Set((state.docExtensions || []).map((ext) => ext.toLowerCase()));
+  return NEW_DOC_TYPES.filter((item) => supported.has(item.ext));
+}
+
+function openNewDocDialog() {
+  const types = availableNewDocTypes();
+  if (!types.length) {
+    toast('当前配置不支持新建文档，请检查 SUPPORTED_EXTENSIONS', true);
+    return;
+  }
+  let destId = state.node || 0;
+  let destPath = state.path.map((node) => node.name);
+  let busy = false;
+
+  const body = document.createElement('div');
+  body.className = 'new-doc-form';
+  body.innerHTML =
+    '<div class="form-row"><label>文档类型</label><select id="newDocType"></select></div>' +
+    '<div class="form-row"><label>文件名</label><div class="new-doc-name-line">' +
+    '<input id="newDocName" type="text" autocomplete="off" placeholder="不含扩展名，例如：会议纪要">' +
+    '<span id="newDocExt" class="new-doc-ext"></span></div></div>' +
+    '<div class="form-row"><label>保存位置</label><div class="new-doc-dest-line">' +
+    '<span id="newDocDest" class="new-doc-dest"></span>' +
+    '<button id="newDocPick" class="ghost" type="button">选择目录</button></div></div>' +
+    '<div class="form-hint">创建后立即打开编辑：txt / md 在页面内编辑，Office 文档用系统默认程序打开；保存后自动加密回写。</div>' +
+    '<div class="form-error" id="newDocError"></div>';
+
+  const typeSelect = body.querySelector('#newDocType');
+  const nameInput = body.querySelector('#newDocName');
+  const extLabel = body.querySelector('#newDocExt');
+  const destLabel = body.querySelector('#newDocDest');
+  const pickBtn = body.querySelector('#newDocPick');
+  const errorEl = body.querySelector('#newDocError');
+  for (const item of types) {
+    const option = document.createElement('option');
+    option.value = item.ext;
+    option.textContent = item.label;
+    typeSelect.appendChild(option);
+  }
+
+  const updateExt = () => { extLabel.textContent = typeSelect.value; };
+  const updateDest = () => {
+    destLabel.textContent = destPath.length ? destPath.join(' / ') : '全部文档';
+    destLabel.title = destLabel.textContent;
+  };
+  updateExt();
+  updateDest();
+  typeSelect.addEventListener('change', updateExt);
+  pickBtn.addEventListener('click', async () => {
+    const picked = await pickNode(destId, destPath, '新建文档位置');
+    if (!picked) return;
+    destId = picked.id || 0;
+    destPath = picked.path || [];
+    updateDest();
+  });
+
+  const setBusy = (value) => {
+    busy = value;
+    const primary = modal.footer.querySelector('.primary');
+    if (primary) {
+      primary.disabled = value;
+      primary.textContent = value ? '创建中…' : '创建并打开';
+    }
+  };
+
+  const submit = async () => {
+    if (busy) return false;
+    let base = nameInput.value.trim();
+    for (const item of types) {
+      if (base.toLowerCase().endsWith(item.ext)) {
+        base = base.slice(0, -item.ext.length).trim();
+        break;
+      }
+    }
+    if (!base) {
+      errorEl.textContent = '文件名不能为空';
+      nameInput.focus();
+      return false;
+    }
+    if (/[\\/]/.test(base)) {
+      errorEl.textContent = '文件名不能包含路径分隔符';
+      nameInput.focus();
+      return false;
+    }
+    if (base.startsWith('.') || base.startsWith('~$')) {
+      errorEl.textContent = '文件名不能以点或 ~$ 开头';
+      nameInput.focus();
+      return false;
+    }
+    errorEl.textContent = '';
+    setBusy(true);
+    try {
+      const data = await api('/api/docs', {
+        method: 'POST',
+        body: { node_id: destId, name: base + typeSelect.value },
+      });
+      closeModal();
+      invalidateTree();
+      toast('已创建：' + data.doc.name);
+      if (state.mode === 'search') $('#searchInput').value = '';
+      await selectNode(data.doc.node_id || 0);
+      if (isTextEditable(data.doc.name)) {
+        await editTextDoc(data.doc.id, data.doc.name);
+      } else {
+        await openWithSystem(data.doc.id, data.doc.name);
+      }
+      await refreshStatus();
+      return false;
+    } catch (err) {
+      errorEl.textContent = err.message;
+      setBusy(false);
+      return false;
+    }
+  };
+
+  const modal = openModal({
+    title: '新建文档',
+    body,
+    footer: [
+      { label: '取消', kind: 'ghost', onClick: () => true },
+      { label: '创建并打开', kind: 'primary', onClick: submit },
+    ],
+  });
+  nameInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      submit();
+    }
+  });
+  setTimeout(() => nameInput.focus(), 30);
+}
+
 /* ---------------------------------------------------------------- 打开 / 预览 */
+function isTextEditable(name) {
+  return /\.(txt|md|markdown)$/i.test(name || '');
+}
+
+function isMarkdownEditable(name) {
+  return /\.(md|markdown)$/i.test(name || '');
+}
+
 function previewType(name) {
   if (/\.(docx|wps|wpt)$/i.test(name)) return 'docx';
   if (/\.(xlsx|xlsm|et|ett)$/i.test(name)) return 'xlsx';
   if (/\.(pptx|pptm|ppsx|ppsm|potx|potm|dps|dpt)$/i.test(name)) return 'pptx';
+  if (/\.(md|markdown)$/i.test(name)) return 'markdown';
+  if (/\.txt$/i.test(name)) return 'text';
   if (/\.pdf$/i.test(name)) return 'pdf';
   if (/\.(jpg|jpeg|png|gif|webp|bmp|svg|ico|tiff|tif)$/i.test(name)) return 'image';
   return null;
@@ -1700,6 +1869,12 @@ function previewType(name) {
 async function openWithSystem(docId, name) {
   try {
     const result = await api('/api/docs/' + docId + '/open', { method: 'POST', body: {} });
+    if (result.no_writeback) {
+      if (result.launched) toast('已打开图片：' + name);
+      else if (result.temp) toast('图片明文位置：' + result.temp);
+      else toast('未能调起系统默认程序：' + name, true);
+      return;
+    }
     if (result.launched) {
       toast(
         '已打开：' + name + '，关闭后自动加密回写' +
@@ -1711,6 +1886,239 @@ async function openWithSystem(docId, name) {
   } catch (err) {
     toast(err.message, true);
   }
+}
+
+async function editTextDoc(docId, name) {
+  let data;
+  try {
+    data = await api('/api/docs/' + docId + '/text');
+  } catch (err) {
+    toast(err.message, true);
+    return;
+  }
+  const markdown = isMarkdownEditable(name);
+  let dirty = false;
+  let saving = false;
+  let uploading = false;
+  let previewTimer = null;
+  let previewSeq = 0;
+  const body = document.createElement('div');
+  body.className = 'text-editor' + (markdown ? ' text-editor-markdown' : '');
+  const textareaHtml =
+    '<textarea id="textEditorArea" spellcheck="false" autocomplete="off"></textarea>';
+  const toolbarHtml = markdown
+    ? '<div class="text-editor-toolbar">' +
+      '<button type="button" class="ghost" id="textEditorInsertImage">插入图片</button>' +
+      '<span class="text-editor-hint">从系统选择图片，存入全局图片资源库并插入 Markdown（相同图片自动复用）</span>' +
+      '<input type="file" id="textEditorImageInput" accept="image/*" class="hidden">' +
+      '</div>'
+    : '';
+  const editorHtml = markdown
+    ? '<div class="text-editor-split">' + textareaHtml +
+      '<div class="text-editor-preview"><div class="markdown-body" id="textEditorPreview"></div></div></div>'
+    : textareaHtml;
+  body.innerHTML =
+    '<div class="text-editor-meta"><span id="textEditorMeta"></span>' +
+    '<span id="textEditorState">已加载</span></div>' +
+    toolbarHtml +
+    editorHtml +
+    '<div class="text-editor-warning hidden" id="textEditorWarning">' +
+    '<span>有未保存的修改。</span>' +
+    '<button type="button" class="ghost" id="textEditorKeep">继续编辑</button>' +
+    '<button type="button" class="danger" id="textEditorDiscard">放弃并关闭</button>' +
+    '</div>' +
+    '<div class="form-error" id="textEditorError"></div>';
+  const area = body.querySelector('#textEditorArea');
+  const meta = body.querySelector('#textEditorMeta');
+  const stateLabel = body.querySelector('#textEditorState');
+  const warning = body.querySelector('#textEditorWarning');
+  const errorEl = body.querySelector('#textEditorError');
+  const previewEl = body.querySelector('#textEditorPreview');
+  const imageInput = body.querySelector('#textEditorImageInput');
+  const insertImageBtn = body.querySelector('#textEditorInsertImage');
+  area.value = data.text || '';
+  const updateMeta = () => {
+    meta.textContent = data.encoding + ' · ' +
+      (data.newline === '\r\n' ? 'CRLF' : 'LF') + ' · ' +
+      area.value.length + ' 字符' + (markdown ? ' · 实时预览' : '');
+  };
+  const markDirty = () => {
+    dirty = true;
+    stateLabel.textContent = '未保存';
+    stateLabel.classList.add('warn');
+  };
+  const renderPreview = async () => {
+    if (!markdown || !previewEl) return;
+    const seq = ++previewSeq;
+    try {
+      const result = await api('/api/markdown/render', {
+        method: 'POST',
+        body: { text: area.value },
+      });
+      if (seq !== previewSeq || !previewEl.isConnected) return;
+      previewEl.innerHTML = result.html || '';
+    } catch (err) {
+      if (seq !== previewSeq || !previewEl.isConnected) return;
+      previewEl.innerHTML = '';
+      const note = document.createElement('div');
+      note.className = 'preview-note error';
+      note.textContent = '实时预览失败：' + err.message;
+      previewEl.appendChild(note);
+    }
+  };
+  const schedulePreview = () => {
+    if (!markdown) return;
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(renderPreview, 220);
+  };
+  area.addEventListener('input', () => {
+    markDirty();
+    updateMeta();
+    warning.classList.add('hidden');
+    schedulePreview();
+  });
+  let modal;
+  const setBusy = (value) => {
+    saving = value;
+    const saveBtn = modal.footer.querySelector('.primary');
+    if (saveBtn) {
+      saveBtn.disabled = value;
+      saveBtn.textContent = value ? '保存中…' : '保存';
+    }
+  };
+  const save = async () => {
+    if (saving) return false;
+    if (uploading) {
+      errorEl.textContent = '图片正在上传，请稍候再保存';
+      return false;
+    }
+    errorEl.textContent = '';
+    warning.classList.add('hidden');
+    clearTimeout(previewTimer);
+    previewSeq += 1;
+    setBusy(true);
+    try {
+      await api('/api/docs/' + docId + '/text', {
+        method: 'POST',
+        body: {
+          text: area.value,
+          encoding: data.encoding,
+          newline: data.newline,
+        },
+      });
+    } catch (err) {
+      errorEl.textContent = err.message;
+      setBusy(false);
+      schedulePreview();
+      return false;
+    }
+    dirty = false;
+    closeModal(true);
+    toast('已保存：' + name);
+    try {
+      await refreshAfterMutation();
+    } catch (err) {
+      toast('已保存，但页面刷新失败：' + err.message, true);
+    }
+    return false;
+  };
+  if (insertImageBtn && imageInput) {
+    insertImageBtn.addEventListener('click', () => imageInput.click());
+    imageInput.addEventListener('change', async () => {
+      const file = imageInput.files && imageInput.files[0];
+      imageInput.value = '';
+      if (!file) return;
+      errorEl.textContent = '';
+      const originalLabel = insertImageBtn.textContent;
+      uploading = true;
+      insertImageBtn.disabled = true;
+      insertImageBtn.textContent = '上传中…';
+      try {
+        const query = new URLSearchParams({
+          name: file.name,
+          size: String(file.size),
+        });
+        const res = await fetch('/api/assets?' + query.toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: file,
+        });
+        let payload = null;
+        try { payload = await res.json(); } catch (err) { /* ignore */ }
+        if (!res.ok) {
+          if (res.status === 401) showGate('unlock');
+          throw new Error((payload && payload.error) || ('HTTP ' + res.status));
+        }
+        const asset = payload && payload.asset;
+        if (!asset || !asset.url) throw new Error('上传失败：返回数据无效');
+        const start = area.selectionStart;
+        const end = area.selectionEnd;
+        const selected = area.value.slice(start, end).replace(/[\r\n]+/g, ' ').trim();
+        const alt = (selected || String(asset.name || file.name || '图片').replace(/\.[^.]+$/, ''))
+          .replace(/[\[\]\r\n]/g, ' ').trim() || '图片';
+        const snippet = '![' + alt + '](' + asset.url + ')';
+        const before = area.value.slice(0, start);
+        const after = area.value.slice(end);
+        const padBefore = before && !before.endsWith('\n') ? '\n' : '';
+        const padAfter = after && !after.startsWith('\n') ? '\n' : '';
+        area.value = before + padBefore + snippet + padAfter + after;
+        const cursor = (before + padBefore + snippet).length;
+        area.selectionStart = area.selectionEnd = cursor;
+        area.focus();
+        markDirty();
+        updateMeta();
+        warning.classList.add('hidden');
+        schedulePreview();
+        toast(asset.dedup ? '已引用现有图片：' + file.name : '已插入图片：' + file.name);
+      } catch (err) {
+        errorEl.textContent = err.message;
+      } finally {
+        uploading = false;
+        insertImageBtn.disabled = false;
+        insertImageBtn.textContent = originalLabel;
+      }
+    });
+  }
+  modal = openModal({
+    title: '编辑：' + name,
+    body,
+    wide: true,
+    xwide: markdown,
+    closable: false,
+    footer: [
+      {
+        label: '取消',
+        kind: 'ghost',
+        onClick: () => {
+          if (!dirty) {
+            closeModal(true);
+            return false;
+          }
+          warning.classList.remove('hidden');
+          return false;
+        },
+      },
+      { label: '保存', kind: 'primary', onClick: save },
+    ],
+  });
+  body.querySelector('#textEditorKeep').addEventListener('click', () => {
+    warning.classList.add('hidden');
+  });
+  body.querySelector('#textEditorDiscard').addEventListener('click', () => {
+    dirty = false;
+    clearTimeout(previewTimer);
+    previewSeq += 1;
+    closeModal(true);
+  });
+  area.addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      save();
+    }
+  });
+  updateMeta();
+  if (markdown) renderPreview();
+  setTimeout(() => area.focus(), 30);
 }
 
 function renderXlsxPreview(body, data) {
@@ -1832,6 +2240,7 @@ async function previewImage(docId, name) {
 async function previewDoc(docId, name) {
   state.preview = { id: docId, name };
   $('#previewTitle').textContent = name;
+  $('#previewOpen').textContent = isTextEditable(name) ? '在页面中编辑' : '用系统程序打开';
   const body = $('#previewBody');
   body.className = 'preview-body';
   const kind = previewType(name);
@@ -1867,7 +2276,14 @@ function closePreview() {
 
 $('#previewClose').addEventListener('click', closePreview);
 $('#previewOpen').addEventListener('click', () => {
-  if (state.preview) openWithSystem(state.preview.id, state.preview.name);
+  if (!state.preview) return;
+  const { id, name } = state.preview;
+  if (isTextEditable(name)) {
+    closePreview();
+    editTextDoc(id, name);
+    return;
+  }
+  openWithSystem(id, name);
 });
 $('#preview').addEventListener('click', (event) => {
   if (event.target === $('#preview')) closePreview();

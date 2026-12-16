@@ -2,7 +2,7 @@
 
 内网文档加密 + 分级管理 + 文件名模糊搜索工具。仅使用 Python 3 标准库，后端基于 `http.server`，前端为原生 HTML/CSS/JS，无任何第三方依赖。
 
-当前版本 **0.9.8**，已经包含完整的 V1 交互：层级管理、浏览器上传、批量选择 / 移动 / 删除、监控目录增量扫描、待导入任务、后台移动导入、加密打开、编辑关闭后自动加密回写与 docx / xlsx / pptx / PDF 页面内预览。
+当前版本 **0.9.14**，已经包含完整的 V1 交互：层级管理、浏览器上传、新建文档、批量选择 / 移动 / 删除、监控目录增量扫描、待导入任务、后台移动导入、加密打开、编辑关闭后自动加密回写、Markdown 实时预览 / 全局图片资源插入（SHA-256 去重），以及 docx / xlsx / pptx / Markdown / PDF / 图片页面内预览。
 
 ## 目录结构
 
@@ -12,9 +12,12 @@ doc-spirit/
 ├── cipher.py             # 加密模块：Provider 接口 + SimpleCipher（可替换）
 ├── store.py              # 数据层：SQLite、层级树、文档记录、保险库、监控任务
 ├── search.py             # 搜索：RECALL_SORT（FTS/LIKE + difflib）/ FUZZ（fzf 式子序列）
-├── preview.py            # docx / xlsx / pptx -> HTML 页面内预览
+├── mathrender.py         # Markdown 数学公式的轻量 LaTeX -> HTML 渲染
+├── newdoc.py             # 新建 docx / xlsx / pptx / txt / md 的初始内容
+├── preview.py            # docx / xlsx / pptx / Markdown -> HTML 页面内预览
 ├── dep_check.py          # 目标机环境 / 依赖 / 功能自检
 ├── config.py             # 后台配置：监控目录、搜索方法、扩展名等
+├── templates/            # 新建 Office 文档使用的空白模板
 ├── run.sh                # 启动脚本
 ├── web/
 │   ├── index.html        # 页面结构
@@ -26,7 +29,7 @@ doc-spirit/
 │   ├── package.sh        # 生成可拷贝到目标机的源码包
 │   ├── check_kylin.sh    # 在麒麟 arm64 容器中跑自检 + 冒烟测试
 │   └── doc-spirit.service # Kylin systemd 用户服务
-├── data/                 # 运行时生成：doc_spirit.db + vault/
+├── data/                 # 运行时生成：doc_spirit.db + vault/（加密文档 + 明文图片）+ assets/（Markdown 图片资源）
 └── README.md
 ```
 
@@ -54,7 +57,7 @@ python3 server.py --host 0.0.0.0 --port 8765
 |---|---|---|
 | `--host` | `127.0.0.1` | 监听地址 |
 | `--port` | `8765` | 监听端口 |
-| `--data-dir` | `./data` | 数据目录（数据库 + 密文保险库） |
+| `--data-dir` | `./data` | 数据目录（数据库 + 保险库；图片以明文保存） |
 | `--trash-dir` | 项目目录下 `trash` | 监控目录导入完成后的源文件移入这里 |
 | `--timeout` | `600` | 闲置自动锁定秒数 |
 | `--no-open` | 关闭 | 只解密、不调起系统程序（测试 / 服务器环境用） |
@@ -90,9 +93,20 @@ python3 server.py --host 0.0.0.0 --port 8765
 - 所有上传（包括逐文件选择和文件夹选择）都只接收 `config.py` 中 `SUPPORTED_EXTENSIONS` 列出的扩展名；没有扩展名的文件一律忽略，服务端也会再次校验，无法绕过前端。
 - 选择文件夹时还会跳过隐藏文件/目录、`~$` 开头的 Office/WPS 临时文件、`.tmp/.bak/.swp` 等临时后缀；弹层会显示已过滤的无关文件数量。
 - 逐文件选择同样执行扩展名校验，扩展名不在支持列表中的文件不会被上传。
-- 文件直接流式加密写入保险库，不产生明文临时文件；原文件保留在用户电脑上。
+- 非图片文件直接流式加密写入保险库，不产生明文临时文件；图片文件不加密，原样写入 `data/vault/images/`。原文件保留在用户电脑上。
+- 普通上传的图片仍作为文档出现在目录中；Markdown 编辑器里「插入图片」使用独立流程，图片不进入目录，而是保存到全局 `data/assets/`，不会出现在目录或搜索结果中。
 - 顺序上传，显示逐文件进度与总进度，可取消；同名文档允许存在多份。
 - 上传完成后进度卡汇总成功 / 失败数量，底部只保留一个主按钮 `关闭`，不再同时显示“取消”和“上传完成”。
+
+### 新建文档
+
+- 目录浏览工具栏和搜索结果工具栏都有 `＋ 新建文档`。
+- 新建弹层支持 `docx`、`pptx`、`xlsx`、`txt`、`md`；只显示当前 `SUPPORTED_EXTENSIONS` 允许的类型。
+- 默认保存到当前目录，也可以点 `选择目录` 用层级选择器指定其他目录。
+- 文件名输入不含扩展名，弹层会按所选类型自动追加扩展名；服务端会再次校验类型、路径分隔符和扩展名白名单。
+- Office 文档使用 `templates/` 中的空白文档模板，纯文本和 Markdown 从空内容开始。
+- 新建 `txt` / `md` 后直接在页面内打开文本编辑器；新建 `docx` / `pptx` / `xlsx` 后调用系统默认程序打开。
+- 页面内文本编辑保存时立即加密写回，不产生明文临时文件；Office 文档沿用原有编辑会话，关闭编辑器后自动回写。
 
 ### 批量操作
 
@@ -154,6 +168,7 @@ WATCH_DIRS = [
 ### 搜索
 
 - 只搜索文件名（不搜索文件夹名和正文）。
+- 搜索范围跟随当前所在目录：只返回当前目录及其全部子目录中的文档；在根目录（全部文档）搜索时返回整个文档库。搜索标题会显示当前范围，例如 `项目A 及子目录`。
 - 结果展示高亮后的完整文件名、完整层级路径（可点击跳转）、大小和相关度分数。
 - 关键词不是连续子串时按“按序子序列”高亮；例如搜索“建设方案”会在“建设实施方案”中高亮“建设”和“方案”，并使用独立的高对比色。
 - 相关度分数默认显示，可在 `config.py` 中设置 `SHOW_SEARCH_SCORE = False` 隐藏；排序和召回逻辑不受影响。
@@ -164,9 +179,16 @@ WATCH_DIRS = [
 
 ### 打开与预览
 
-- 文档行右侧固定显示「预览」「打开」按钮；支持页面内预览的格式才显示「预览」，不支持的格式只显示「打开」。
-- 点击文档行本身不再预览或打开；搜索结果里的文档行也使用同样的两个按钮。
-- 「打开」会把文件解密到权限 `0700` 的私有目录，明文文件权限为 `0600`，然后调用系统默认程序。
+- 文档行右侧按类型显示「预览」/「编辑」/「打开」：txt 和 Markdown 都有预览和编辑，Office / PDF / 图片按原有方式显示预览或系统打开。
+- 图片文档不再加密：上传和监控导入时原样保存到 `data/vault/images/<随机ID>.<扩展名>`，预览接口直接读取原始字节；旧版本已加密的图片会在解锁时自动迁移为明文。图片「打开」直接调起系统程序，不创建编辑会话，也没有加密回写。
+- 点击文档行本身不再预览或打开；搜索结果里的文档行也使用同样的按钮。
+- `.txt` / `.md` / `.markdown` 不再调用系统默认程序，而是打开页面内文本编辑器；编辑器读取时在内存中解密，保存时直接加密并原子替换保险库文件，不产生明文临时文件。
+- Markdown 编辑器采用左右分栏：左侧编辑，右侧在停止输入约 220 ms 后通过 `/api/markdown/render` 实时渲染；保存前即可看到标题、公式、表格和图片效果。
+- Markdown 编辑器工具栏提供「插入图片」：只接受图片内容（按文件头校验，伪装成图片的其他文件会被拒绝），单张上限 50 MB；图片保存到全局 `data/assets/<sha256>.<扩展名>`，编辑器在光标处插入 `![名称](/api/assets/{sha256})`，右侧预览立即显示。
+- 全局图片资源按内容 SHA-256 去重：同一张图片重复上传时不会写入新文件，而是直接返回并引用已有资源。资源目录没有目录浏览、列表或搜索入口，只能通过 Markdown 中的资源地址读取；删除 Markdown 或取消编辑不会自动清理资源。
+- 页面内编辑器保留原文件的 UTF-8 / UTF-8 BOM / GB18030 编码和 LF / CRLF 换行风格；单文件上限 5 MB，保存后立即更新文档大小。
+- 如果同一文档正在系统编辑器中打开，页面内编辑会拒绝读取和保存，避免两份内容互相覆盖。
+- 非文本文件「打开」会把文件解密到权限 `0700` 的私有目录，明文文件权限为 `0600`，然后调用系统默认程序。
 - 系统程序关闭后自动加密回写：服务端通过进程文件句柄、命令行参数以及 Office/WPS 锁文件判断文件是否仍在使用；确认关闭并静默一段时间后，把最新内容流式加密到新的保险库文件，校验通过后原子替换旧密文，再删除明文临时目录。
 - 如果文件没有实际修改，只删除明文临时文件，不做无意义的重新加密。
 - 同一文档的并发打开会复用同一个编辑会话，不会生成多份明文副本互相覆盖。
@@ -175,7 +197,10 @@ WATCH_DIRS = [
 - 有文档正在编辑时禁止锁定，避免在明文仍存在时清除内存密钥。
 - 回写失败（磁盘满、校验失败等）时不会删除明文临时文件，而是保留内容并在 `编辑中` 面板显示错误，用户可以重试，避免修改丢失。
 - 服务正常退出（Ctrl+C / SIGTERM）时会先尝试回写所有编辑会话，再清理临时目录。
-- 页面内预览支持 `.docx`、`.xlsx` / `.xlsm`、`.pptx` / `.pptm` / `.ppsx` / `.ppsm` / `.potx` / `.potm`、`.pdf`。
+- 页面内预览支持 `.txt`、`.docx`、`.xlsx` / `.xlsm`、`.pptx` / `.pptm` / `.ppsx` / `.ppsm` / `.potx` / `.potm`、`.md` / `.markdown`、`.pdf`。
+- `.txt`：服务端按 UTF-8（兼容 GB18030）解码，使用保留空格和换行的 `<pre>` 样式展示，内容全部 HTML 转义。
+- `.md` / `.markdown`：服务端按 UTF-8（兼容 GB18030）解码，用标准库实现标题、段落、粗体 / 斜体、行内代码、代码块、引用、列表、分隔线、简单表格、链接和图片渲染；原文 HTML 一律转义，不执行脚本。图片仅允许 `/api/`、`http://`、`https://` 地址，其他地址显示占位提示。
+- Markdown 数学公式：支持行内 `$...$`、`\(...\)` 和块级 `$$...$$`、`\[...\]`；支持分数 `\frac`、根号 `\sqrt`、上下标、希腊字母、常用运算符、函数名和基础文本样式。公式渲染同样只使用标准库，不加载外部 MathJax / KaTeX。
 - `.docx`：服务端在内存中解密，用 `zipfile + ElementTree` 解析 WordprocessingML 并转成经过转义的 HTML；图片显示为占位符。
 - `.xlsx` / `.xlsm`：服务端在内存中解密，用 `zipfile + ElementTree` 读取 workbook、sharedStrings、styles 和 worksheet，渲染成 HTML 表格；支持多工作表页签、共享字符串、数字、日期和公式缓存值。
 - XLSX 预览限制为最多 8 个工作表、每个工作表 200 行 × 50 列；不完整还原合并单元格、图表、条件格式和复杂样式。
@@ -245,7 +270,7 @@ SHOW_SEARCH_SCORE = True
 SERACH_METHOD = "RECALL_SORT"
 ```
 
-- `FUZZ` 会全库扫描文件名，文档量特别大时比 FTS 召回慢；它只接受按序子序列，不做错字替换。
+- `FUZZ` 会扫描当前搜索范围内的文件名，文档量特别大时比 FTS 召回慢；它只接受按序子序列，不做错字替换。
 
 系统程序编辑文档后的自动回写节奏也在 `config.py` 中配置：
 
@@ -278,7 +303,7 @@ python3 dep_check.py          # 必须全部通过
 ./run.sh --host 0.0.0.0 --port 8765
 ```
 
-发布包包含 `config.py` 和 `scripts/doc-spirit.service`，但不包含 `data/`、`encrypted_test/`、`dist/`、`venv/` 和缓存文件。
+发布包包含 `config.py`、`mathrender.py`、`newdoc.py`、`templates/` 和 `scripts/doc-spirit.service`，但不包含 `data/`、`encrypted_test/`、`dist/`、`venv/` 和缓存文件。
 
 ### Kylin systemd 用户服务（登录后自动启动）
 
@@ -331,9 +356,9 @@ python3 tests/smoke_test.py   # 端到端冒烟测试（临时目录，独立实
 python3 dep_check.py          # 目标机器依赖 / 环境 / 功能自检
 ```
 
-`tests/smoke_test.py` 当前覆盖 120 项检查：静态前端、初始化、后台支持扩展名、搜索打分显示配置、搜索高亮、批量选择跨目录/搜索状态、搜索结果页进入批量模式、层级与文档增删改移、上传单文件 / 同名文件 / 目录结构、上传扩展名过滤（无扩展名/不支持类型）与目录上传过滤（隐藏/临时/非文档）、加密落盘无明文、FTS / 短词 / 错字 / 非连续关键词搜索、FUZZ 子序列排序 / 非法方法回退 / SERACH_METHOD=FUZZ 配置、完整层级路径、docx / xlsx / pptx 页面内预览、WPS OOXML 兼容预览与原生格式提示、PDF 预览接口、解密打开 / 编辑关闭后自动加密回写 / 编辑期间禁止锁定 / 手动完成编辑 / 并发打开复用会话 / 另存为文件保护、后台 `config.py` 监控目录同步 / 基线 / include_existing / 新文件 / 扫描过滤、任务层级 / 任务重命名 / 后台导入使用重命名 / trash 唯一批次 / 重复导入同名文件 / 忽略、级联删除、锁定 / 错误密码 / keep-alive 解锁。
+`tests/smoke_test.py` 当前覆盖 169 项检查：静态前端、初始化、后台支持扩展名、搜索打分显示配置、搜索高亮、批量选择跨目录/搜索状态、搜索结果页进入批量模式、新建文档 / 新建文档打开编辑会话、txt / md 页面内读取保存、txt 页面内预览、Markdown 页面内预览 / 数学公式 / 图片 / 未保存实时渲染、全局图片资源上传 / SHA-256 去重 / 非图片拒绝 / 目录与搜索隔离、当前目录及子目录范围搜索 / 根目录全库搜索 / 非法层级拒绝、层级与文档增删改移、上传单文件 / 同名文件 / 目录结构、上传扩展名过滤（无扩展名/不支持类型）与目录上传过滤（隐藏/临时/非文档）、加密落盘无明文、图片明文落盘与原始字节预览 / 直接打开、FTS / 短词 / 错字 / 非连续关键词搜索、FUZZ 子序列排序 / 非法方法回退 / SERACH_METHOD=FUZZ 配置、完整层级路径、docx / xlsx / pptx 页面内预览、WPS OOXML 兼容预览与原生格式提示、PDF 预览接口、解密打开 / 编辑关闭后自动加密回写 / 编辑期间禁止锁定 / 手动完成编辑 / 并发打开复用会话 / 另存为文件保护、后台 `config.py` 监控目录同步 / 基线 / include_existing / 新文件 / 扫描过滤、任务层级 / 任务重命名 / 后台导入使用重命名 / trash 唯一批次 / 重复导入同名文件 / 忽略、级联删除、锁定 / 错误密码 / keep-alive 解锁。
 
-`dep_check.py` 用于在目标机器上逐项检查 Python 版本、标准库、项目文件、模块 import、SQLite/FTS5/trigram、加解密、数据层、搜索、docx / xlsx / pptx 预览和端口；失败会打印完整 Traceback。脚本自动把所在目录加入 `sys.path`，因此请在项目根目录运行，或用 `--root` 指定。
+`dep_check.py` 用于在目标机器上逐项检查 Python 版本、标准库、项目文件、模块 import、SQLite/FTS5/trigram、加解密、数据层、搜索、txt / docx / xlsx / pptx / Markdown 预览、数学公式渲染、新建文档模板和端口；失败会打印完整 Traceback。脚本自动把所在目录加入 `sys.path`，因此请在项目根目录运行，或用 `--root` 指定。
 
 > 在 Python 交互环境里直接 `import cipher` 只有在项目根目录（或已设置 `PYTHONPATH`）时才有效，从其他目录运行报 `ModuleNotFoundError` 属于正常现象，不是代码问题。
 
@@ -359,10 +384,11 @@ watch_dirs(id, path, recursive, include_existing,
 watch_files(id, watch_id, rel_path, source_path, name, size, mtime,
             state, node_id, error, created_at, updated_at, imported_doc_id,
             UNIQUE(watch_id, rel_path))
+assets(sha256, ext, size, created_at)             -- Markdown 图片资源索引，按内容哈希去重
 docs_fts USING fts5(name, doc_id UNINDEXED, tokenize='trigram')  -- 可用时创建
 ```
 
-文件名和层级为明文（搜索/展示需要），文件内容加密后存放在 `data/vault/<随机ID>.dsp`。
+文件名和层级为明文（搜索/展示需要）。非图片文件内容加密后存放在 `data/vault/<随机ID>.dsp`；图片按原格式明文存放在 `data/vault/images/<随机ID>.<扩展名>`，不加密。Markdown 插图单独保存在 `data/assets/<sha256>.<扩展名>`，只建立 `assets` 索引，不写入 `docs`，因此不会出现在目录树或搜索结果中。
 
 监控目录导入完成后，源文件会以明文移入项目根目录的 `trash/`（可用 `--trash-dir` 修改）。`trash/` 用于误导入后的找回，不会被加密；请限制它的访问权限并定期清理。
 
@@ -374,14 +400,21 @@ docs_fts USING fts5(name, doc_id UNINDEXED, tokenize='trigram')  -- 可用时创
 | POST | `/api/setup` | `{password}` 首次设置主密码 |
 | POST | `/api/unlock` / `/api/lock` | 解锁 / 锁定 |
 | GET | `/api/tree?parent_id=0` | 子层级 + 当前层级文档 + 路径 |
-| GET | `/api/search?q=&limit=50&exclude_nodes=1,2` | 文件名模糊搜索；`exclude_nodes` 会排除这些文件夹及其全部子目录 |
+| GET | `/api/search?q=&limit=50&node_id=1&exclude_nodes=1,2` | 文件名模糊搜索；`node_id` 限定当前层级及其全部子目录（0 或省略为全库），`exclude_nodes` 会排除这些文件夹及其全部子目录 |
 | POST | `/api/upload?node_id=&name=&rel_path=&size=` | 原始二进制流上传 |
 | POST | `/api/nodes` | `{parent_id, name}` 新建文件夹 |
 | PATCH / DELETE | `/api/nodes/{id}` | 重命名 / 移动 / 删除（级联） |
 | PATCH / DELETE | `/api/docs/{id}` | 重命名 / 移动 / 删除文档 |
 | POST | `/api/docs/{id}/open` | 解密并交给系统程序 |
-| GET | `/api/docs/{id}/preview` | docx / xlsx / pptx 页面内预览，返回 HTML、工作表数据或 WPS 不支持提示 |
+| POST | `/api/docs` | `{node_id, name}` 新建空白 docx / xlsx / pptx / txt / md |
+| GET | `/api/docs/{id}/text` | 读取可页面内编辑的 txt / md 文本 |
+| POST | `/api/docs/{id}/text` | `{text, encoding, newline}` 直接加密保存页面编辑内容 |
+| GET | `/api/docs/{id}/preview` | docx / xlsx / pptx / Markdown / txt / 图片页面内预览，返回 HTML、工作表数据或图片元信息 |
 | GET | `/api/docs/{id}/pdf` | PDF 页面内预览，返回 `application/pdf` |
+| GET | `/api/docs/{id}/image` | 图片预览，直接返回原始字节和对应 MIME 类型 |
+| POST | `/api/markdown/render` | `{text}` 渲染未保存的 Markdown 文本，供编辑器实时预览 |
+| POST | `/api/assets?name=&size=` | 原始二进制流上传 Markdown 插图；只接受图片，按 SHA-256 去重，返回 `{asset:{sha256,url,...}}` |
+| GET | `/api/assets/{sha256}` | 读取全局图片资源，返回原始字节和图片 MIME 类型 |
 | GET | `/api/watch` | 列出配置中的监控目录及待处理数 |
 | POST | `/api/watch/{id}/scan` | 立即扫描某个监控目录 |
 | GET | `/api/edits` | 正在编辑的文档会话 |
@@ -424,7 +457,7 @@ python3 dep_check.py --root /path/to/doc-spirit
 | SQLite | 3.32.3，FTS5 可用，无 trigram |
 | 搜索引擎 | 自动退化为 LIKE + difflib（`search: none`） |
 | `dep_check.py` | 全部通过 |
-| `tests/smoke_test.py` | 120 项全部通过 |
+| `tests/smoke_test.py` | 169 项全部通过 |
 | 真实 docx / xlsx / PDF | 导入、解密、docx / xlsx 页面内预览、PDF 接口通过 |
 
 复现：
@@ -442,7 +475,7 @@ IMAGE=macrosan/kylin:v10-sp1 ./scripts/check_kylin.sh
 - 加密算法是混淆级，不抵抗密码分析；后续增加 AES Provider + 批量重加密迁移。
 - 暂不支持修改主密码、按会话隔离解锁、trash 恢复界面、导入去重。
 - 搜索只覆盖文件名；正文 / PDF / Office 文本索引后续再做。
-- 页面内预览覆盖 docx、xlsx / xlsm、pptx / pptm / ppsx / ppsm、PDF；xlsx / pptx 不完整还原合并单元格、图表、条件格式、母版、动画和精确坐标，公式显示缓存值。
+- 页面内预览覆盖 txt、docx、xlsx / xlsm、pptx / pptm / ppsx / ppsm、Markdown、PDF、常见图片；Markdown 是常用语法子集，不执行原始 HTML；数学公式是轻量 LaTeX 子集，不保证复杂宏包、矩阵、多行对齐和完整排版；xlsx / pptx 不完整还原合并单元格、图表、条件格式、母版、动画和精确坐标，公式显示缓存值。
 - `.wps` / `.et` / `.dps` 原生二进制格式没有公开的稳定标准库解析方案；只有实际为 OOXML 包的文件可以 best-effort 预览，其余请使用系统程序打开。
 - 老式 `.doc` / `.xls` / `.ppt` 及 WPS 私有格式仍使用系统程序打开；PDF 预览依赖浏览器内置阅读器。
 - 用系统程序编辑期间，明文临时文件是桌面程序工作的必要条件；服务端用 `0700` 目录和 `0600` 文件权限限制访问，并在关闭后自动回写清理。
@@ -452,7 +485,10 @@ IMAGE=macrosan/kylin:v10-sp1 ./scripts/check_kylin.sh
 - 停止服务前应关闭所有系统编辑程序；服务退出时会保存当时的快照，但退出之后编辑器再保存的修改无法再被捕获。
 - 进程被强制杀死或机器断电时，`/tmp/docspirit-*` 可能残留明文临时目录，且未回写的修改无法自动恢复；这是异常终止下的已知风险，正常退出会自动处理。
 - 删除临时文件是普通文件系统 unlink，不保证在 SSD、日志文件系统或备份中做物理擦除。
-- Markdown / 纯文本等轻量格式的页面内预览尚未加入。
+- 纯文本 `.txt` 支持页面内预览和编辑；Markdown 支持常用语法子集、轻量数学公式预览、实时渲染和从系统选择图片插入。
+- 图片不加密是明确的产品选择：能直接看到 `data/vault/images/` 和 `data/assets/` 中的原图，请依赖操作系统文件权限保护数据目录；备份或拷贝这些目录时也会得到明文图片。
+- 全局图片资源没有管理界面，也没有引用计数或自动清理；删除 Markdown 后资源文件仍会保留，后续相同 SHA-256 的图片仍会复用。需要清理时请直接处理 `data/assets/` 和 `assets` 表。
+- 新建 Office 文档依赖 `templates/` 中的空白模板；模板缺失时新建会报错。新建后能否自动打开取决于目标机是否有关联的 Office / WPS / 文本编辑器。
 - 上传是复制语义；只有监控目录导入是移动 + 校验 + 把源文件移入 `trash/`。
 - 所有上传、目录上传和监控扫描都按 `SUPPORTED_EXTENSIONS` 过滤；无扩展名的文件一律忽略。
 - 文件名、层级名和路径在数据库中是明文，这是搜索与展示的需要；敏感文件名请自行评估。

@@ -8,6 +8,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -35,15 +36,17 @@ except ImportError:  # Python 3.6
         allow_reuse_address = True
 
 from cipher import CipherError, VERIFY_TOKEN, default_provider, get_provider
+from newdoc import is_creatable_extension, new_document_bytes
 from preview import (
-    PreviewError, render_docx, render_pptx, render_wps_document,
-    render_wps_presentation, render_wps_spreadsheet, render_xlsx,
+    PreviewError, render_docx, render_markdown, render_pptx, render_text,
+    render_wps_document, render_wps_presentation, render_wps_spreadsheet,
+    render_xlsx,
 )
 from search import SearchEngine, normalize_search_method
-from store import SourceChangedError, Store
+from store import IMAGE_EXTENSIONS, SourceChangedError, Store
 
 APP_NAME = "Doc Spirit"
-APP_VERSION = "0.9.8"
+APP_VERSION = "0.9.14"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
 
@@ -51,8 +54,17 @@ API_NODE = re.compile(r"^/api/nodes/(\d+)$")
 API_DOC = re.compile(r"^/api/docs/(\d+)$")
 API_DOC_OPEN = re.compile(r"^/api/docs/(\d+)/open$")
 API_DOC_PREVIEW = re.compile(r"^/api/docs/(\d+)/preview$")
+API_DOC_TEXT = re.compile(r"^/api/docs/(\d+)/text$")
 API_DOC_PDF = re.compile(r"^/api/docs/(\d+)/pdf$")
 API_DOC_IMAGE = re.compile(r"^/api/docs/(\d+)/image$")
+API_MARKDOWN_RENDER = re.compile(r"^/api/markdown/render$")
+API_ASSET = re.compile(r"^/api/assets/([0-9a-f]{64})$")
+
+TEXT_EDIT_EXTENSIONS = (".txt", ".md", ".markdown")
+TEXT_EDIT_MAX_BYTES = 5 * 1024 * 1024
+TEXT_EDIT_ENCODINGS = ("utf-8", "utf-8-sig", "gb18030")
+
+MARKDOWN_ASSET_MAX_BYTES = 50 * 1024 * 1024
 
 IMAGE_MIME_MAP = {
     ".jpg": "image/jpeg",
@@ -70,6 +82,10 @@ IMAGE_MIME_MAP = {
 
 def _image_mime(ext):
     return IMAGE_MIME_MAP.get(ext, "application/octet-stream")
+
+
+def is_plain_image_row(row):
+    return Store.is_plain_image(row["ext"] if "ext" in row.keys() else "", row["vault_name"])
 
 API_WATCH_SCAN = re.compile(r"^/api/watch/(\d+)/scan$")
 API_TASK = re.compile(r"^/api/tasks/(\d+)$")
@@ -272,6 +288,11 @@ class App:
         with self.state_lock:
             self.key = key
             self.last_active = time.time()
+        try:
+            self.store.migrate_plain_images(self.provider, key)
+        except Exception:
+            # 迁移失败不应阻止解锁；旧图片仍可按密文读取。
+            pass
         return {"ok": True, "locked": False}
 
     def lock(self):
@@ -339,6 +360,29 @@ class App:
         return result
 
     # ------------------------------------------------------------ 上传 / 打开
+    def create_doc(self, node_id, name):
+        key = self._current_key()
+        safe_name = (name or "").strip()
+        if not safe_name:
+            raise ApiError("文件名不能为空")
+        if "/" in safe_name or "\\" in safe_name or "\x00" in safe_name:
+            raise ApiError("文件名不能包含路径分隔符")
+        ext = os.path.splitext(safe_name)[1].lower()
+        if not is_creatable_extension(ext):
+            raise ApiError("不支持新建该类型的文档：%s" % (ext or "无扩展名"))
+        try:
+            data = new_document_bytes(ext)
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        try:
+            doc = self.store.import_upload(
+                io.BytesIO(data), safe_name, node_id, "", self.provider, key, len(data)
+            )
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        self.touch()
+        return doc
+
     def upload_doc(self, reader, name, node_id, rel_path, expected_size):
         key = self._current_key()
         with self.state_lock:
@@ -352,6 +396,43 @@ class App:
                 self.active_uploads -= 1
         self.touch()
         return doc
+
+    def upload_image_asset(self, reader, name, expected_size):
+        """Markdown 插图：只接收图片，保存到全局资源目录并按 SHA-256 去重。"""
+        self._current_key()
+        if expected_size > MARKDOWN_ASSET_MAX_BYTES:
+            raise ApiError(
+                "图片超过 %d MB，暂不支持插入" % (MARKDOWN_ASSET_MAX_BYTES // 1024 // 1024),
+                413,
+            )
+        with self.state_lock:
+            self.active_uploads += 1
+        try:
+            asset = self.store.import_image_asset(reader, expected_size)
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        finally:
+            with self.state_lock:
+                self.active_uploads -= 1
+        asset["url"] = "/api/assets/" + asset["sha256"]
+        asset["name"] = os.path.basename(name or "") or ("image" + asset["ext"])
+        self.touch()
+        return {"ok": True, "asset": asset}
+
+    def get_image_asset(self, sha256):
+        self._current_key()
+        asset = self.store.get_image_asset(sha256)
+        if not asset:
+            raise ApiError("图片资源不存在", 404)
+        try:
+            if os.path.getsize(asset["path"]) > MARKDOWN_ASSET_MAX_BYTES:
+                raise ApiError("图片资源过大", 413)
+            with open(asset["path"], "rb") as handle:
+                data = handle.read()
+        except OSError:
+            raise ApiError("图片资源不存在", 404)
+        self.touch()
+        return data, _image_mime(asset["ext"]), sha256
 
     def _edit_doc_lock(self, doc_id):
         with self.edit_lock:
@@ -372,6 +453,35 @@ class App:
         if not row:
             raise ApiError("文档不存在", 404)
         safe_name = os.path.basename(row["name"]) or "document"
+
+        if is_plain_image_row(row):
+            image_path = os.path.join(self.store.vault, row["vault_name"])
+            if not os.path.isfile(image_path):
+                raise ApiError("图片文件缺失", 404)
+            if self.no_open:
+                self.touch()
+                return {
+                    "ok": True,
+                    "name": safe_name,
+                    "launched": False,
+                    "temp": image_path,
+                    "no_writeback": True,
+                }
+            try:
+                self._launch(image_path)
+                launched = True
+            except Exception:
+                launched = False
+            self.touch()
+            if not launched:
+                raise ApiError("未能调起系统默认程序")
+            return {
+                "ok": True,
+                "name": safe_name,
+                "launched": True,
+                "temp": None,
+                "no_writeback": True,
+            }
 
         existing = self._active_edit_for_doc(doc_id)
         if existing and not os.path.isfile(existing["temp_path"]):
@@ -796,7 +906,7 @@ class App:
         self.touch()
         return {"ok": True, "status": session["status"]}
 
-    def _decrypted_document(self, doc_id, max_bytes):
+    def _decrypted_document(self, doc_id, max_bytes, action="页面内预览"):
         key = self._current_key()
         row = self.store.get_doc(doc_id)
         if not row:
@@ -804,16 +914,98 @@ class App:
         vault_path = os.path.join(self.store.vault, row["vault_name"])
         try:
             if os.path.getsize(vault_path) > max_bytes:
-                raise ApiError("文件过大，暂不支持页面内预览")
+                raise ApiError("文件过大，暂不支持%s" % action)
             with open(vault_path, "rb") as handle:
                 blob = handle.read()
         except OSError:
             raise ApiError("文档文件缺失", 404)
+        if is_plain_image_row(row):
+            return row, blob
         try:
             data = self.provider.decrypt_bytes(blob, key)
         except CipherError:
             raise ApiError("解密失败：密码错误或文件已损坏")
         return row, data
+
+    def read_text_doc(self, doc_id):
+        if self._active_edit_for_doc(doc_id):
+            raise ApiError("该文档正在系统编辑器中打开，请先关闭编辑器或完成回写", 409)
+        row, data = self._decrypted_document(doc_id, TEXT_EDIT_MAX_BYTES, "页面内编辑")
+        ext = (row["ext"] or "").lower()
+        if ext not in TEXT_EDIT_EXTENSIONS:
+            raise ApiError("该文档不是可页面内编辑的纯文本")
+        encoding = None
+        if data.startswith(b"\xef\xbb\xbf"):
+            encoding = "utf-8-sig"
+        else:
+            try:
+                data.decode("utf-8")
+                encoding = "utf-8"
+            except UnicodeDecodeError:
+                try:
+                    data.decode("gb18030")
+                    encoding = "gb18030"
+                except UnicodeDecodeError:
+                    raise ApiError("文本编码无法识别，暂不支持页面内编辑")
+        text = data.decode(encoding)
+        crlf = text.count("\r\n")
+        lf = text.count("\n") - crlf
+        newline = "\r\n" if crlf > lf else "\n"
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        self.touch()
+        return {
+            "ok": True,
+            "id": row["id"],
+            "node_id": row["node_id"] or 0,
+            "name": row["name"],
+            "size": row["size"],
+            "encoding": encoding,
+            "newline": newline,
+            "text": text,
+        }
+
+    def save_text_doc(self, doc_id, payload):
+        key = self._current_key()
+        row = self.store.get_doc(doc_id)
+        if not row:
+            raise ApiError("文档不存在", 404)
+        ext = (row["ext"] or "").lower()
+        if ext not in TEXT_EDIT_EXTENSIONS:
+            raise ApiError("该文档不是可页面内编辑的纯文本")
+        if self._active_edit_for_doc(doc_id):
+            raise ApiError("该文档正在系统编辑器中打开，请先关闭编辑器或完成回写", 409)
+        text = payload.get("text")
+        if not isinstance(text, str):
+            raise ApiError("缺少文本内容")
+        if "\x00" in text:
+            raise ApiError("文本不能包含 NUL 字符")
+        encoding = str(payload.get("encoding") or "utf-8").lower()
+        if encoding not in TEXT_EDIT_ENCODINGS:
+            encoding = "utf-8"
+        newline = payload.get("newline")
+        if newline not in ("\n", "\r\n"):
+            newline = "\n"
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if newline == "\r\n":
+            text = text.replace("\n", "\r\n")
+        try:
+            data = text.encode(encoding)
+        except UnicodeEncodeError:
+            raise ApiError("文本包含当前编码无法保存的字符")
+        if len(data) > TEXT_EDIT_MAX_BYTES:
+            raise ApiError("文本超过 5 MB，暂不支持页面内保存")
+        try:
+            result = self.store.replace_doc_bytes(doc_id, data, self.provider, key)
+        except ValueError as exc:
+            raise ApiError(str(exc))
+        self.touch()
+        return {
+            "ok": True,
+            "id": doc_id,
+            "size": result["size"],
+            "encoding": encoding,
+            "newline": newline,
+        }
 
     def preview_doc(self, doc_id):
         row, data = self._decrypted_document(doc_id, 50 * 1024 * 1024)
@@ -821,6 +1013,32 @@ class App:
         docx_exts = (".docx", ".wps", ".wpt")
         xlsx_exts = (".xlsx", ".xlsm", ".et", ".ett")
         pptx_exts = (".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".dps", ".dpt")
+        if ext == ".txt":
+            try:
+                html = render_text(data)
+            except PreviewError as exc:
+                raise ApiError(str(exc))
+            self.touch()
+            return {
+                "ok": True,
+                "kind": "text",
+                "name": row["name"],
+                "html": html,
+                "size": row["size"],
+            }
+        if ext in (".md", ".markdown"):
+            try:
+                html = render_markdown(data)
+            except PreviewError as exc:
+                raise ApiError(str(exc))
+            self.touch()
+            return {
+                "ok": True,
+                "kind": "markdown",
+                "name": row["name"],
+                "html": html,
+                "size": row["size"],
+            }
         if ext in docx_exts:
             try:
                 if ext == ".docx":
@@ -873,9 +1091,7 @@ class App:
                 "size": row["size"],
                 "wps_fallback": ext in (".dps", ".dpt"),
             }
-        image_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg",
-                      ".ico", ".tiff", ".tif")
-        if ext in image_exts:
+        if ext in IMAGE_EXTENSIONS:
             self.touch()
             return {
                 "ok": True,
@@ -897,12 +1113,31 @@ class App:
     def preview_image(self, doc_id):
         row, data = self._decrypted_document(doc_id, 50 * 1024 * 1024)
         ext = (row["ext"] or "").lower()
-        image_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg",
-                      ".ico", ".tiff", ".tif")
-        if ext not in image_exts:
+        if ext not in IMAGE_EXTENSIONS:
             raise ApiError("该文档不是图片")
         self.touch()
         return row["name"], data, _image_mime(ext)
+
+    def render_markdown_text(self, payload):
+        """渲染尚未保存的 Markdown 文本，供编辑器实时预览。"""
+        self._current_key()
+        text = payload.get("text")
+        if not isinstance(text, str):
+            raise ApiError("缺少 Markdown 文本")
+        if "\x00" in text:
+            raise ApiError("文本不能包含 NUL 字符")
+        try:
+            data = text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ApiError("文本包含无法编码的字符")
+        if len(data) > TEXT_EDIT_MAX_BYTES:
+            raise ApiError("文本超过 5 MB，暂不支持实时预览")
+        try:
+            html = render_markdown(data)
+        except PreviewError as exc:
+            raise ApiError(str(exc))
+        self.touch()
+        return {"ok": True, "html": html}
 
 
     @staticmethod
@@ -1054,7 +1289,7 @@ def _static_path(url_path):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DocSpirit/0.9.8"
+    server_version = "DocSpirit/0.9.14"
 
     def log_message(self, fmt, *args):
         if args and str(args[0]).startswith(("4", "5")):
@@ -1209,6 +1444,50 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "doc": doc})
             return
 
+        if method == "POST" and path == "/api/assets":
+            self.close_connection = True
+            name = (query.get("name") or [""])[0]
+            raw_length = self.headers.get("Content-Length")
+            if raw_length is None:
+                raise ApiError("缺少 Content-Length", 411)
+            try:
+                length = int(raw_length)
+            except ValueError:
+                raise ApiError("Content-Length 无效")
+            if length > MARKDOWN_ASSET_MAX_BYTES:
+                raise ApiError(
+                    "图片超过 %d MB，暂不支持插入"
+                    % (MARKDOWN_ASSET_MAX_BYTES // 1024 // 1024),
+                    413,
+                )
+            size_param = (query.get("size") or [""])[0]
+            if size_param:
+                try:
+                    if int(size_param) != length:
+                        raise ApiError("文件大小与声明不一致")
+                except ValueError:
+                    raise ApiError("size 参数无效")
+            reader = BoundedReader(self.rfile, length)
+            result = app.upload_image_asset(reader, name, length)
+            self._json(200, result)
+            return
+
+        if method == "POST" and path == "/api/markdown/render":
+            payload = self._read_json()
+            self._json(200, app.render_markdown_text(payload))
+            return
+
+        if method == "POST" and path == "/api/docs":
+            payload = self._read_json()
+            try:
+                node_id = int(payload.get("node_id") or 0)
+            except (TypeError, ValueError):
+                raise ApiError("node_id 无效")
+            name = str(payload.get("name") or "")
+            doc = app.create_doc(node_id or None, name)
+            self._json(200, {"ok": True, "doc": doc})
+            return
+
         if method == "GET" and path == "/api/tree":
             raw_parent = (query.get("parent_id") or ["0"])[0]
             try:
@@ -1228,6 +1507,15 @@ class Handler(BaseHTTPRequestHandler):
                 limit = max(1, min(int(raw_limit), 200))
             except ValueError:
                 limit = 50
+            raw_scope = (query.get("node_id") or ["0"])[0]
+            try:
+                scope_node_id = int(raw_scope) if raw_scope else 0
+            except ValueError:
+                raise ApiError("node_id 无效")
+            if scope_node_id < 0:
+                raise ApiError("node_id 无效")
+            if scope_node_id and not app.store.node_info(scope_node_id):
+                raise ApiError("当前层级不存在", 404)
             exclude_node_ids = set()
             for raw_id in (query.get("exclude_nodes") or [""])[0].split(","):
                 raw_id = raw_id.strip()
@@ -1239,7 +1527,12 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if node_id > 0:
                     exclude_node_ids.add(node_id)
-            self._json(200, app.search.search(text, limit, exclude_node_ids))
+            self._json(
+                200,
+                app.search.search(
+                    text, limit, exclude_node_ids, scope_node_id or None
+                ),
+            )
             return
 
         match = API_NODE.match(path)
@@ -1283,6 +1576,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, app.open_doc(int(match.group(1))))
             return
 
+        match = API_DOC_TEXT.match(path)
+        if match:
+            doc_id = int(match.group(1))
+            if method == "GET":
+                self._json(200, app.read_text_doc(doc_id))
+                return
+            if method == "POST":
+                payload = self._read_json()
+                self._json(200, app.save_text_doc(doc_id, payload))
+                return
+
         match = API_DOC_PREVIEW.match(path)
         if method == "GET" and match:
             self._json(200, app.preview_doc(int(match.group(1))))
@@ -1300,6 +1604,12 @@ class Handler(BaseHTTPRequestHandler):
             name, data, mime = app.preview_image(int(match.group(1)))
             disposition = "inline; filename*=UTF-8''%s" % quote(name or "image")
             self._send(200, data, mime, {"Content-Disposition": disposition})
+            return
+
+        match = API_ASSET.match(path)
+        if method == "GET" and match:
+            data, mime, sha256 = app.get_image_asset(match.group(1))
+            self._send(200, data, mime, {"ETag": '"%s"' % sha256})
             return
 
         if method == "GET" and path == "/api/edits":

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """数据层：SQLite 表结构、层级/文档管理、加密保险库、监控目录与待导入任务。"""
 
+import hashlib
+import io
 import os
 import shutil
 import sqlite3
@@ -30,6 +32,13 @@ CREATE INDEX IF NOT EXISTS idx_docs_node ON docs(node_id);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+    sha256 TEXT PRIMARY KEY,
+    ext TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS watch_dirs (
@@ -96,6 +105,40 @@ TEMP_FILE_SUFFIXES = (
     ".partial",
     ".download",
 )
+IMAGE_EXTENSIONS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg",
+    ".ico", ".tiff", ".tif",
+)
+
+
+def detect_image_ext(path):
+    """按文件头识别图片类型，返回规范扩展名；非图片返回 None。"""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(4096)
+    except OSError:
+        return None
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp"
+    if head.startswith(b"BM"):
+        return ".bmp"
+    if head.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00")):
+        return ".ico"
+    if head.startswith((b"II*\x00", b"MM\x00*")):
+        return ".tif"
+    lowered = head.lower().lstrip(b"\xef\xbb\xbf\x00 \t\r\n")
+    if lowered.startswith(b"<svg") or (
+        (lowered.startswith(b"<?xml") or lowered.startswith(b"<!--"))
+        and b"<svg" in lowered[:2048]
+    ):
+        return ".svg"
+    return None
 class SourceChangedError(Exception):
     """回写时源文件仍在变化，稍后重试。"""
 
@@ -169,9 +212,15 @@ class Store:
         )
         self._trash_lock = threading.Lock()
         self.vault = os.path.join(self.data_dir, "vault")
+        self.images = os.path.join(self.vault, "images")
+        self.assets = os.path.join(self.data_dir, "assets")
         os.makedirs(self.vault, exist_ok=True)
+        os.makedirs(self.images, exist_ok=True)
+        os.makedirs(self.assets, exist_ok=True)
         self._chmod(self.data_dir, 0o700)
         self._chmod(self.vault, 0o700)
+        self._chmod(self.images, 0o700)
+        self._chmod(self.assets, 0o700)
         self.db_path = os.path.join(self.data_dir, "doc_spirit.db")
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -189,6 +238,7 @@ class Store:
             )
         self._chmod(self.db_path, 0o600)
         self._cleanup_partial_vault()
+        self._cleanup_partial_assets()
 
     def _migrate_locked(self):
         """为旧数据库补充新增字段。"""
@@ -228,6 +278,17 @@ class Store:
                 if name.endswith(".tmp"):
                     try:
                         os.remove(os.path.join(self.vault, name))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    def _cleanup_partial_assets(self):
+        try:
+            for name in os.listdir(self.assets):
+                if name.startswith(".asset-") and name.endswith(".tmp"):
+                    try:
+                        os.remove(os.path.join(self.assets, name))
                     except OSError:
                         pass
         except OSError:
@@ -702,6 +763,182 @@ class Store:
         except OSError:
             pass
 
+    @staticmethod
+    def is_plain_image(ext, vault_name):
+        """图片以明文保存；旧版本已加密的 .dsp 图片仍走解密读取。"""
+        vault_name = vault_name or ""
+        return vault_name.startswith("images/") or (
+            (ext or "").lower() in IMAGE_EXTENSIONS and not vault_name.endswith(".dsp")
+        )
+
+    def _store_plain_image(self, source, ext, expected_size=None):
+        """把图片原样写入 vault/images，不做加密。返回 (vault_name, size)。"""
+        ext = (ext or "").lower()
+        if ext not in IMAGE_EXTENSIONS:
+            raise ValueError("不是支持的图片类型")
+        vault_name = "images/%s%s" % (uuid.uuid4().hex, ext)
+        dst = os.path.join(self.vault, vault_name)
+        temp_path = os.path.join(self.vault, ".image-" + uuid.uuid4().hex + ".tmp")
+        try:
+            if hasattr(source, "read"):
+                reader = source
+                close_reader = False
+            else:
+                reader = open(source, "rb")
+                close_reader = True
+            try:
+                with open(temp_path, "wb") as out:
+                    shutil.copyfileobj(reader, out, 1024 * 1024)
+            finally:
+                if close_reader:
+                    reader.close()
+            size = os.path.getsize(temp_path)
+            if expected_size is not None and size != expected_size:
+                raise ValueError("上传大小不一致")
+            self._chmod(temp_path, 0o600)
+            os.replace(temp_path, dst)
+            self._fsync_dir(self.images)
+            return vault_name, size
+        except Exception:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            raise
+
+    def migrate_plain_images(self, provider, key):
+        """把旧版本加密保存的图片迁移为明文图片，失败时保留原文件。"""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT id, ext, vault_name FROM docs WHERE vault_name LIKE '%.dsp'"
+            ).fetchall()
+        migrated = 0
+        for row in rows:
+            ext = (row["ext"] or "").lower()
+            if ext not in IMAGE_EXTENSIONS:
+                continue
+            src = os.path.join(self.vault, row["vault_name"])
+            if not os.path.isfile(src):
+                continue
+            temp_path = os.path.join(self.vault, ".migrate-" + uuid.uuid4().hex + ".tmp")
+            vault_name = "images/%s%s" % (uuid.uuid4().hex, ext)
+            dst = os.path.join(self.vault, vault_name)
+            try:
+                provider.decrypt_stream(src, temp_path, key)
+                size = os.path.getsize(temp_path)
+                self._chmod(temp_path, 0o600)
+                os.replace(temp_path, dst)
+                self._fsync_dir(self.images)
+                with self.lock, self.conn:
+                    cur = self.conn.execute(
+                        "UPDATE docs SET vault_name=?, size=? WHERE id=? AND vault_name=?",
+                        (vault_name, size, row["id"], row["vault_name"]),
+                    )
+                    if cur.rowcount != 1:
+                        raise ValueError("图片已发生变化")
+                try:
+                    os.remove(src)
+                except OSError:
+                    pass
+                migrated += 1
+            except Exception:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+        return migrated
+
+    # ------------------------------------------------------------ Markdown 图片资源
+    def import_image_asset(self, reader, expected_size=None):
+        """把图片保存到全局资源目录，并按 SHA-256 去重。"""
+        temp_path = os.path.join(self.assets, ".asset-" + uuid.uuid4().hex + ".tmp")
+        digest = hashlib.sha256()
+        size = 0
+        final_path = None
+        created_file = False
+        try:
+            with open(temp_path, "wb") as out:
+                while True:
+                    chunk = reader.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    out.write(chunk)
+                    size += len(chunk)
+            if expected_size is not None and size != expected_size:
+                raise ValueError("上传大小不一致")
+            ext = detect_image_ext(temp_path)
+            if not ext:
+                raise ValueError("只支持上传图片文件")
+            sha256 = digest.hexdigest()
+            with self.lock, self.conn:
+                row = self.conn.execute(
+                    "SELECT sha256, ext, size, created_at FROM assets WHERE sha256=?",
+                    (sha256,),
+                ).fetchone()
+                if row:
+                    existing_path = os.path.join(self.assets, sha256 + row["ext"])
+                    if os.path.isfile(existing_path):
+                        try:
+                            os.remove(temp_path)
+                        except OSError:
+                            pass
+                        return {
+                            "sha256": sha256,
+                            "ext": row["ext"],
+                            "size": row["size"],
+                            "dedup": True,
+                        }
+                    final_path = existing_path
+                    ext = row["ext"]
+                else:
+                    final_path = os.path.join(self.assets, sha256 + ext)
+                self._chmod(temp_path, 0o600)
+                os.replace(temp_path, final_path)
+                created_file = not row
+                self._fsync_dir(self.assets)
+                if not row:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO assets(sha256, ext, size, created_at) "
+                        "VALUES(?, ?, ?, ?)",
+                        (sha256, ext, size, time.time()),
+                    )
+            return {"sha256": sha256, "ext": ext, "size": size, "dedup": False}
+        except Exception:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+            if created_file and final_path:
+                try:
+                    os.remove(final_path)
+                except OSError:
+                    pass
+            raise
+
+    def get_image_asset(self, sha256):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT sha256, ext, size, created_at FROM assets WHERE sha256=?",
+                (sha256,),
+            ).fetchone()
+        if not row:
+            return None
+        path = os.path.join(self.assets, row["sha256"] + row["ext"])
+        if not os.path.isfile(path):
+            return None
+        return {
+            "sha256": row["sha256"],
+            "ext": row["ext"],
+            "size": row["size"],
+            "created_at": row["created_at"],
+            "path": path,
+        }
+
     # ------------------------------------------------------------ 导入 / 上传
     def import_upload(self, reader, name, node_id, rel_path, provider, key, expected_size=None):
         dirs, name = self.parse_relative_path(rel_path, name)
@@ -723,26 +960,75 @@ class Store:
             for part in dirs:
                 parent_id = self._ensure_child_node_locked(parent_id, part)
 
-        vault_name = uuid.uuid4().hex + ".dsp"
-        dst = os.path.join(self.vault, vault_name)
-        try:
-            info = provider.encrypt_stream(reader, dst, key)
-            if expected_size is not None and info["size"] != expected_size:
-                raise ValueError("上传大小不一致")
-            if not provider.verify_stream(dst, key):
-                raise ValueError("加密校验失败")
-            with self.lock, self.conn:
-                doc_id, ext = self._insert_doc_locked(name, parent_id, info["size"], vault_name)
-        except Exception:
-            self._remove_vault_file(vault_name)
-            raise
+        ext = os.path.splitext(name)[1].lower()
+        if ext in IMAGE_EXTENSIONS:
+            try:
+                vault_name, size = self._store_plain_image(reader, ext, expected_size)
+                with self.lock, self.conn:
+                    doc_id, ext = self._insert_doc_locked(name, parent_id, size, vault_name)
+            except Exception:
+                if "vault_name" in locals():
+                    self._remove_vault_file(vault_name)
+                raise
+        else:
+            vault_name = uuid.uuid4().hex + ".dsp"
+            dst = os.path.join(self.vault, vault_name)
+            try:
+                info = provider.encrypt_stream(reader, dst, key)
+                if expected_size is not None and info["size"] != expected_size:
+                    raise ValueError("上传大小不一致")
+                if not provider.verify_stream(dst, key):
+                    raise ValueError("加密校验失败")
+                size = info["size"]
+                with self.lock, self.conn:
+                    doc_id, ext = self._insert_doc_locked(name, parent_id, size, vault_name)
+            except Exception:
+                self._remove_vault_file(vault_name)
+                raise
         return {
             "id": doc_id,
             "node_id": parent_id,
             "name": name,
             "ext": ext,
-            "size": info["size"],
+            "size": size,
         }
+
+    def replace_doc_bytes(self, doc_id, data, provider, key):
+        """用内存中的新内容原子替换文档密文，供页面内纯文本编辑使用。"""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT id, vault_name FROM docs WHERE id=?", (doc_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("文档已被删除")
+            vault_name = row["vault_name"]
+        vault_path = os.path.join(self.vault, vault_name)
+        enc_path = os.path.join(self.vault, ".edit-" + uuid.uuid4().hex + ".tmp")
+        try:
+            info = provider.encrypt_stream(io.BytesIO(data), enc_path, key)
+            if not provider.verify_stream(enc_path, key):
+                raise ValueError("加密校验失败")
+            self._chmod(enc_path, 0o600)
+            with self.lock, self.conn:
+                row = self.conn.execute(
+                    "SELECT vault_name FROM docs WHERE id=?", (doc_id,)
+                ).fetchone()
+                if not row:
+                    raise ValueError("文档已被删除")
+                if row["vault_name"] != vault_name:
+                    raise ValueError("文档存储已变化，请重试")
+                os.replace(enc_path, vault_path)
+                self._fsync_dir(self.vault)
+                self.conn.execute(
+                    "UPDATE docs SET size=? WHERE id=?", (info["size"], doc_id)
+                )
+        except Exception:
+            try:
+                os.remove(enc_path)
+            except OSError:
+                pass
+            raise
+        return {"id": doc_id, "size": info["size"]}
 
     def write_back_doc(self, doc_id, source_path, provider, key):
         """把系统程序编辑后的明文加密回写，供打开/编辑流程使用。"""
@@ -786,28 +1072,47 @@ class Store:
         return {"id": doc_id, "size": info["size"]}
 
     def import_move_file(self, source_path, node_id, provider, key, trash_destination=None, doc_name=None):
-        """加密 -> 回读比对 -> 把源文件移入项目 trash 目录。用于监控目录任务导入。"""
+        """保存并校验 -> 把源文件移入项目 trash 目录。用于监控目录任务导入；图片不加密。"""
         name = self._clean_doc_name(doc_name or os.path.basename(source_path))
         with self.lock, self.conn:
             if node_id and not self.conn.execute(
                 "SELECT 1 FROM nodes WHERE id=?", (node_id,)
             ).fetchone():
                 raise ValueError("目标层级不存在")
-        vault_name = uuid.uuid4().hex + ".dsp"
-        dst = os.path.join(self.vault, vault_name)
+        ext = os.path.splitext(name)[1].lower()
+        is_plain_image = ext in IMAGE_EXTENSIONS
+        if is_plain_image:
+            before = os.stat(source_path)
+            try:
+                vault_name, size = self._store_plain_image(source_path, ext)
+                after = os.stat(source_path)
+                if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise ValueError("源文件在导入过程中发生变化，源文件未移动")
+            except Exception:
+                if "vault_name" in locals():
+                    self._remove_vault_file(vault_name)
+                raise
+        else:
+            vault_name = uuid.uuid4().hex + ".dsp"
+            dst = os.path.join(self.vault, vault_name)
+            try:
+                info = provider.encrypt_stream(source_path, dst, key)
+                if not provider.verify_matches_source(dst, source_path, key):
+                    raise ValueError("加密校验失败，源文件未移动")
+                size = info["size"]
+            except Exception:
+                self._remove_vault_file(vault_name)
+                raise
         try:
-            info = provider.encrypt_stream(source_path, dst, key)
-            if not provider.verify_matches_source(dst, source_path, key):
-                raise ValueError("加密校验失败，源文件未移动")
             with self.lock, self.conn:
-                doc_id, ext = self._insert_doc_locked(name, node_id, info["size"], vault_name)
+                doc_id, ext = self._insert_doc_locked(name, node_id, size, vault_name)
             try:
                 trash_path = self._move_source_to_trash(source_path, trash_destination)
             except Exception as exc:
                 with self.lock, self.conn:
                     self._delete_fts_locked([doc_id])
                     self.conn.execute("DELETE FROM docs WHERE id=?", (doc_id,))
-                raise ValueError("加密成功，但移动源文件到 trash 失败：%s" % exc)
+                raise ValueError("导入成功，但移动源文件到 trash 失败：%s" % exc)
         except Exception:
             self._remove_vault_file(vault_name)
             raise
@@ -816,7 +1121,7 @@ class Store:
             "node_id": node_id,
             "name": name,
             "ext": ext,
-            "size": info["size"],
+            "size": size,
             "trash_path": trash_path,
         }
 
@@ -871,46 +1176,75 @@ class Store:
             counter += 1
 
     # ------------------------------------------------------------ 搜索支持
-    def fts_candidates(self, match, limit=500):
+    @staticmethod
+    def _scope_sql(scope_node_id, alias="d"):
+        """生成“当前层级及全部子层级”的 SQL 片段，根层级不生成限制。"""
+        if not scope_node_id:
+            return "", "", []
+        prefix = (
+            "WITH RECURSIVE scope(id) AS ("
+            "SELECT ? UNION ALL "
+            "SELECT n.id FROM nodes n JOIN scope s ON n.parent_id = s.id"
+            ") "
+        )
+        return prefix, " AND %s.node_id IN (SELECT id FROM scope)" % alias, [scope_node_id]
+
+    def fts_candidates(self, match, limit=500, scope_node_id=None):
         if not self._fts_available():
             return []
+        prefix, scope_filter, scope_params = self._scope_sql(scope_node_id)
+        sql = (
+            prefix
+            + "SELECT d.id, d.node_id, d.name, d.ext, d.size, bm25(docs_fts) AS rank "
+            "FROM docs_fts JOIN docs d ON d.id = docs_fts.doc_id "
+            "WHERE docs_fts MATCH ?" + scope_filter + " ORDER BY rank LIMIT ?"
+        )
         with self.lock:
             try:
                 return self.conn.execute(
-                    "SELECT d.id, d.node_id, d.name, d.ext, d.size, bm25(docs_fts) AS rank "
-                    "FROM docs_fts JOIN docs d ON d.id = docs_fts.doc_id "
-                    "WHERE docs_fts MATCH ? ORDER BY rank LIMIT ?",
-                    (match, limit),
+                    sql, tuple(scope_params + [match, limit])
                 ).fetchall()
             except sqlite3.Error:
                 return []
 
-    def like_candidates(self, terms, limit=500):
+    def like_candidates(self, terms, limit=500, scope_node_id=None):
+        prefix, scope_filter, scope_params = self._scope_sql(scope_node_id)
         sql = (
-            "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs WHERE "
-            + " AND ".join(["name LIKE ? ESCAPE '\\'"] * len(terms))
+            prefix
+            + "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs d WHERE "
+            + " AND ".join(["d.name LIKE ? ESCAPE '\\'"] * len(terms))
+            + scope_filter
             + " LIMIT ?"
         )
-        params = ["%" + _like_escape(term) + "%" for term in terms] + [limit]
+        params = scope_params + ["%" + _like_escape(term) + "%" for term in terms] + [limit]
         with self.lock:
             return self.conn.execute(sql, params).fetchall()
 
-    def sample_docs(self, limit=20000):
+    def sample_docs(self, limit=20000, scope_node_id=None):
+        prefix, scope_filter, scope_params = self._scope_sql(scope_node_id)
+        sql = (
+            prefix
+            + "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs d "
+            "WHERE 1=1" + scope_filter + " LIMIT ?"
+        )
         with self.lock:
             return self.conn.execute(
-                "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs LIMIT ?",
-                (limit + 1,),
+                sql, tuple(scope_params + [limit + 1])
             ).fetchall()
 
-    def iter_docs(self, batch_size=2000):
-        """按 id 分批遍历全部文档，供 FUZZ 全库子序列扫描使用。"""
+    def iter_docs(self, batch_size=2000, scope_node_id=None):
+        """按 id 分批遍历文档，供 FUZZ 子序列扫描；可限定当前层级及子层级。"""
+        prefix, scope_filter, scope_params = self._scope_sql(scope_node_id)
         last_id = 0
         while True:
+            sql = (
+                prefix
+                + "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs d "
+                "WHERE d.id > ?" + scope_filter + " ORDER BY d.id LIMIT ?"
+            )
             with self.lock:
                 rows = self.conn.execute(
-                    "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs "
-                    "WHERE id > ? ORDER BY id LIMIT ?",
-                    (last_id, batch_size),
+                    sql, tuple(scope_params + [last_id, batch_size])
                 ).fetchall()
             if not rows:
                 return

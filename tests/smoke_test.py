@@ -9,12 +9,15 @@
 运行：python3 tests/smoke_test.py
 """
 
+import binascii
 import glob
+import hashlib
 import http.client
 import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +80,25 @@ def upload(base, node_id, name, data, rel_path=""):
     )
     req = urllib.request.Request(
         base + "/api/upload?" + query,
+        data=data,
+        method="POST",
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            return exc.code, json.loads(raw.decode("utf-8"))
+        except Exception:
+            return exc.code, raw
+
+
+def upload_asset(base, name, data):
+    query = urllib.parse.urlencode({"name": name, "size": str(len(data))})
+    req = urllib.request.Request(
+        base + "/api/assets?" + query,
         data=data,
         method="POST",
         headers={"Content-Type": "application/octet-stream"},
@@ -171,6 +194,12 @@ def run_fuzz_config_test(failures):
         request(base, "POST", "/api/setup", {"password": "test123"})
         upload(base, 0, "建设实施方案.txt", b"positive\n")
         upload(base, 0, "设计方案.txt", b"negative\n")
+        status, scoped_folder = request(
+            base, "POST", "/api/nodes", {"parent_id": 0, "name": "子范围"}
+        )
+        upload(
+            base, scoped_folder["id"], "建设方案子目录.txt", b"scoped\n"
+        )
         status, info = request(base, "GET", "/api/status")
         check("FUZZ 配置写入状态接口", info.get("search_method") == "FUZZ", info.get("search_method"))
         status, result = request(
@@ -179,8 +208,21 @@ def run_fuzz_config_test(failures):
         names = [item["name"] for item in result.get("results", [])]
         check(
             "SERACH_METHOD=FUZZ 走子序列搜索",
-            status == 200 and names == ["建设实施方案.txt"],
+            status == 200 and "建设实施方案.txt" in names
+            and "设计方案.txt" not in names,
             names,
+        )
+        status, result = request(
+            base,
+            "GET",
+            "/api/search?q=" + urllib.parse.quote("建设方案")
+            + "&limit=50&node_id=" + str(scoped_folder["id"]),
+        )
+        scoped_names = [item["name"] for item in result.get("results", [])]
+        check(
+            "FUZZ 搜索限定当前目录及子目录",
+            status == 200 and scoped_names == ["建设方案子目录.txt"],
+            scoped_names,
         )
     finally:
         proc.terminate()
@@ -323,6 +365,21 @@ def make_pdf(path):
     path.write_bytes(bytes(out))
 
 
+def make_png(width=2, height=2):
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", binascii.crc32(kind + data) & 0xFFFFFFFF))
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
 def main():
     work = Path(tempfile.mkdtemp(prefix="docspirit-test-"))
     data_dir = work / "data"
@@ -340,7 +397,7 @@ def main():
         "{'path': %r, 'recursive': True, 'include_existing': False}, "
         "{'path': %r, 'recursive': True, 'include_existing': True}"
         "]\n"
-        "SUPPORTED_EXTENSIONS = ['.docx', '.txt', '.xlsx', '.pdf', '.pptx', '.wps', '.et', '.dps']\n"
+        "SUPPORTED_EXTENSIONS = ['.docx', '.txt', '.xlsx', '.pdf', '.pptx', '.wps', '.et', '.dps', '.md', '.png']\n"
         "SHOW_SEARCH_SCORE = False\n"
         "SERACH_METHOD = 'RECALL_SORT'\n"
         "EDIT_MIN_SESSION_SECONDS = 3\n"
@@ -431,6 +488,23 @@ def main():
             "批量选择托盘与目录锁定样式已接入",
             b".batch-tray" in css and b".folder-row.batch-locked" in css,
         )
+        check(
+            "新建文档与 Markdown 预览已接入前端",
+            b"function openNewDocDialog" in js and b"markdown" in js
+            and b".markdown-body" in css,
+        )
+        check(
+            "纯文本页面编辑已接入前端",
+            b"function editTextDoc" in js and b"function isTextEditable" in js
+            and b"/text" in js and b".text-editor" in css,
+        )
+        check(
+            "Markdown 实时预览与插入图片已接入前端",
+            b"function isMarkdownEditable" in js and b"/api/markdown/render" in js
+            and b"/api/assets?" in js and "插入图片".encode("utf-8") in js
+            and b"text-editor-split" in js and b".text-editor-split" in css
+            and b"img.md-image" in css,
+        )
         status, _ = request(base, "GET", "/../server.py")
         check("路径穿越被拒绝", status == 404)
 
@@ -445,7 +519,7 @@ def main():
         check(
             "状态接口返回后台支持的文件扩展名",
             ".docx" in extensions and ".txt" in extensions
-            and ".xlsx" in extensions and ".pdf" in extensions and ".png" not in extensions,
+            and ".xlsx" in extensions and ".pdf" in extensions and ".png" in extensions,
             extensions,
         )
         check("状态接口返回搜索打分显示配置", info.get("show_search_score") is False)
@@ -520,6 +594,10 @@ def main():
         status, doc6 = upload(base, project_id, "说明.pdf", pdf_bytes)
         check("上传 pdf", status == 200 and doc6["doc"]["ext"] == ".pdf", doc6)
         pdf_id = doc6["doc"]["id"]
+        png_bytes = make_png()
+        status, image_doc = upload(base, project_id, "图片样例.png", png_bytes)
+        check("上传图片", status == 200 and image_doc["doc"]["ext"] == ".png", image_doc)
+        image_id = image_doc["doc"]["id"]
 
         # 目录上传过滤：隐藏/临时/非文档文件应被服务端拒绝。
         status, _ = upload(
@@ -557,7 +635,7 @@ def main():
         finance_docs = [item["name"] for item in tree["docs"]]
         check("上传后的文档列表", sorted(finance_docs) == sorted(["2025年财务报告.txt", "说明.txt", long_name]), finance_docs)
         status, info = request(base, "GET", "/api/status")
-        check("文档计数", info.get("docs") == 13, info.get("docs"))
+        check("文档计数", info.get("docs") == 14, info.get("docs"))
 
         # ---------------------------------------------------- 加密落盘
         vault_files = glob.glob(str(data_dir / "vault" / "*.dsp"))
@@ -568,6 +646,308 @@ def main():
             if any(needle in blob for needle in needles) or not blob.startswith(b"DSP1"):
                 leak = True
         check("保险库中无明文", len(vault_files) == 13 and not leak, len(vault_files))
+        plain_images = glob.glob(str(data_dir / "vault" / "images" / "*.png"))
+        check(
+            "图片以明文保存且不生成 .dsp 密文",
+            len(plain_images) == 1 and Path(plain_images[0]).read_bytes() == png_bytes,
+            plain_images,
+        )
+        status, image_preview = request(base, "GET", "/api/docs/%d/preview" % image_id)
+        check(
+            "图片页面内预览",
+            status == 200 and image_preview.get("kind") == "image"
+            and image_preview.get("mime") == "image/png",
+            image_preview,
+        )
+        status, headers, image_bytes = request_raw(
+            base, "/api/docs/%d/image" % image_id
+        )
+        check(
+            "图片接口直接返回原始字节",
+            status == 200 and image_bytes == png_bytes
+            and headers.get("Content-Type") == "image/png",
+            (status, headers.get("Content-Type")),
+        )
+        status, image_open = request(base, "POST", "/api/docs/%d/open" % image_id, {})
+        check(
+            "图片直接使用明文文件打开，不创建编辑会话",
+            status == 200 and image_open.get("no_writeback") is True
+            and image_open.get("temp", "").endswith(".png"),
+            image_open,
+        )
+
+        # ---------------------------------------------------- Markdown 全局图片资源
+        png_sha = hashlib.sha256(png_bytes).hexdigest()
+        status, asset1 = upload_asset(base, "插图.png", png_bytes)
+        check(
+            "Markdown 插图上传到全局资源库",
+            status == 200 and asset1.get("asset", {}).get("sha256") == png_sha
+            and asset1.get("asset", {}).get("url") == "/api/assets/" + png_sha
+            and asset1.get("asset", {}).get("dedup") is False,
+            asset1,
+        )
+        status, asset2 = upload_asset(base, "副本.jpg", png_bytes)
+        check(
+            "相同 SHA-256 图片直接复用",
+            status == 200 and asset2.get("asset", {}).get("sha256") == png_sha
+            and asset2.get("asset", {}).get("dedup") is True,
+            asset2,
+        )
+        asset_files = glob.glob(str(data_dir / "assets" / (png_sha + ".*")))
+        check(
+            "全局图片资源按 SHA-256 只保存一份",
+            len(asset_files) == 1 and Path(asset_files[0]).read_bytes() == png_bytes,
+            asset_files,
+        )
+        status, asset_headers, asset_bytes = request_raw(
+            base, "/api/assets/" + png_sha
+        )
+        check(
+            "全局图片资源可被 Markdown 引用",
+            status == 200 and asset_bytes == png_bytes
+            and asset_headers.get("Content-Type") == "image/png",
+            (status, asset_headers.get("Content-Type")),
+        )
+        status, _ = request(base, "GET", "/api/assets/" + "0" * 64)
+        check("不存在的图片资源返回 404", status == 404)
+        status, fake_asset = upload_asset(base, "伪装.png", b"not an image")
+        check("插入图片拒绝伪装成图片的文件", status == 400, fake_asset)
+        status, text_asset = upload_asset(base, "说明.txt", b"plain text")
+        check("插入图片只支持图片文件", status == 400, text_asset)
+        status, info = request(base, "GET", "/api/status")
+        status, tree = request(base, "GET", "/api/tree?parent_id=0")
+        status, search_result = request(
+            base, "GET", "/api/search?q=" + urllib.parse.quote("插图") + "&limit=50"
+        )
+        check(
+            "全局图片资源不出现在目录和搜索中",
+            info.get("docs") == 14 and tree.get("docs") == []
+            and all(item.get("name") not in ("插图.png", "副本.png", "副本.jpg")
+                    for item in search_result.get("results", [])),
+            (info.get("docs"), tree.get("docs"), search_result),
+        )
+        status, asset_markdown = request(
+            base,
+            "POST",
+            "/api/markdown/render",
+            {"text": "![资源图](/api/assets/%s)" % png_sha},
+        )
+        check(
+            "Markdown 可渲染全局图片资源",
+            status == 200
+            and '<img class="md-image" src="/api/assets/%s"' % png_sha
+            in asset_markdown.get("html", ""),
+            asset_markdown,
+        )
+
+        # ---------------------------------------------------- 新建文档 / Markdown 预览
+        created = {}
+        for ext, name in (
+            (".docx", "新建Word.docx"),
+            (".pptx", "新建演示.pptx"),
+            (".xlsx", "新建表格.xlsx"),
+            (".txt", "新建文本.txt"),
+            (".md", "新建Markdown.md"),
+        ):
+            status, result = request(
+                base, "POST", "/api/docs", {"node_id": project_id, "name": name}
+            )
+            created[ext] = result.get("doc") if isinstance(result, dict) else None
+            check(
+                "新建文档：" + ext,
+                status == 200 and created[ext] and created[ext].get("ext") == ext,
+                result,
+            )
+        status, result = request(
+            base, "POST", "/api/docs", {"node_id": project_id, "name": "新建文本.txt"}
+        )
+        check(
+            "新建文档保存到指定目录",
+            status == 200 and result["doc"]["node_id"] == project_id,
+            result,
+        )
+        status, _ = request(
+            base, "POST", "/api/docs", {"node_id": project_id, "name": "不支持.exe"}
+        )
+        check("新建文档拒绝不支持的类型", status == 400)
+        status, _ = request(
+            base, "POST", "/api/docs", {"node_id": project_id, "name": "没有扩展名"}
+        )
+        check("新建文档拒绝无扩展名", status == 400)
+
+        if created.get(".docx"):
+            status, result = request(
+                base, "GET", "/api/docs/%d/preview" % created[".docx"]["id"]
+            )
+            check(
+                "新建 docx 可预览",
+                status == 200 and result.get("kind") == "docx" and "html" in result,
+                result,
+            )
+            status, opened = request(
+                base, "POST", "/api/docs/%d/open" % created[".docx"]["id"], {}
+            )
+            check(
+                "新建文档可进入编辑会话",
+                status == 200 and opened.get("edit_status") == "editing" and opened.get("temp"),
+                opened,
+            )
+            if opened.get("edit_id"):
+                status, finished = request(
+                    base, "POST", "/api/edits/%s/finish" % opened["edit_id"], {}
+                )
+                check(
+                    "新建文档关闭后回写并清理",
+                    status == 200 and finished.get("status") == "saved"
+                    and not os.path.exists(opened.get("temp") or ""),
+                    finished,
+                )
+        if created.get(".pptx"):
+            status, result = request(
+                base, "GET", "/api/docs/%d/preview" % created[".pptx"]["id"]
+            )
+            check(
+                "新建 pptx 可预览",
+                status == 200 and result.get("kind") == "pptx"
+                and "pptx-slide" in result.get("html", ""),
+                result,
+            )
+        if created.get(".xlsx"):
+            status, result = request(
+                base, "GET", "/api/docs/%d/preview" % created[".xlsx"]["id"]
+            )
+            check(
+                "新建 xlsx 可预览",
+                status == 200 and result.get("kind") == "xlsx" and result.get("sheets"),
+                result,
+            )
+        if created.get(".md"):
+            status, result = request(
+                base, "GET", "/api/docs/%d/preview" % created[".md"]["id"]
+            )
+            check(
+                "新建 md 可预览",
+                status == 200 and result.get("kind") == "markdown"
+                and "空文档" in result.get("html", ""),
+                result,
+            )
+
+        if created.get(".txt"):
+            txt_id = created[".txt"]["id"]
+            status, text_info = request(base, "GET", "/api/docs/%d/text" % txt_id)
+            check(
+                "纯文本页面编辑读取",
+                status == 200 and text_info.get("text") == ""
+                and text_info.get("node_id") == project_id
+                and text_info.get("encoding") in ("utf-8", "utf-8-sig", "gb18030"),
+                text_info,
+            )
+            saved_text = "第一行\n第二行\n"
+            status, saved = request(
+                base,
+                "POST",
+                "/api/docs/%d/text" % txt_id,
+                {
+                    "text": saved_text,
+                    "encoding": text_info.get("encoding"),
+                    "newline": text_info.get("newline"),
+                },
+            )
+            check("纯文本页面保存", status == 200 and saved.get("size", 0) > 0, saved)
+            status, text_info = request(base, "GET", "/api/docs/%d/text" % txt_id)
+            check(
+                "纯文本保存后内容一致",
+                status == 200 and text_info.get("text") == saved_text,
+                text_info,
+            )
+            status, txt_preview = request(base, "GET", "/api/docs/%d/preview" % txt_id)
+            check(
+                "纯文本页面内预览",
+                status == 200 and txt_preview.get("kind") == "text"
+                and "plain-text-view" in txt_preview.get("html", "")
+                and "第一行" in txt_preview.get("html", ""),
+                txt_preview,
+            )
+            status, opened = request(base, "POST", "/api/docs/%d/open" % txt_id, {})
+            status_text, locked_text = request(base, "GET", "/api/docs/%d/text" % txt_id)
+            check(
+                "系统编辑会话期间禁止页面编辑",
+                status == 200 and status_text == 409,
+                locked_text,
+            )
+            if opened.get("edit_id"):
+                request(base, "POST", "/api/edits/%s/finish" % opened["edit_id"], {})
+        if created.get(".md"):
+            md_id = created[".md"]["id"]
+            status, saved = request(
+                base,
+                "POST",
+                "/api/docs/%d/text" % md_id,
+                {
+                    "text": "# 页面编辑标题\n\n**页面保存**\n",
+                    "encoding": "utf-8",
+                    "newline": "\n",
+                },
+            )
+            check("Markdown 页面保存", status == 200 and saved.get("size", 0) > 0, saved)
+            status, result = request(base, "GET", "/api/docs/%d/preview" % md_id)
+            check(
+                "Markdown 页面保存后可预览",
+                status == 200 and result.get("kind") == "markdown"
+                and "<h1>页面编辑标题</h1>" in result.get("html", "")
+                and "<strong>页面保存</strong>" in result.get("html", ""),
+                result,
+            )
+        if created.get(".docx"):
+            status, result = request(
+                base,
+                "POST",
+                "/api/docs/%d/text" % created[".docx"]["id"],
+                {"text": "not text"},
+            )
+            check("非纯文本拒绝页面保存", status == 400, result)
+
+        markdown_source = (
+            "# Markdown 标题\n\n**粗体** 和 `inline code`\n\n"
+            "行内公式 $E=mc^2$。\n\n"
+            "$$\n\\frac{a}{b}\n$$\n\n"
+            "![图片样例](/api/docs/%d/image)\n\n"
+            "- 项目一\n- 项目二\n\n<script>alert(1)</script>\n" % image_id
+        ).encode("utf-8")
+        status, markdown_doc = upload(
+            base, project_id, "Markdown预览样例.md", markdown_source
+        )
+        check("上传 Markdown 样例", status == 200, markdown_doc)
+        status, result = request(
+            base, "GET", "/api/docs/%d/preview" % markdown_doc["doc"]["id"]
+        )
+        markdown_html = result.get("html", "") if isinstance(result, dict) else ""
+        check(
+            "Markdown 页面内预览",
+            status == 200 and result.get("kind") == "markdown"
+            and "<h1>Markdown 标题</h1>" in markdown_html
+            and "<strong>粗体</strong>" in markdown_html
+            and "<code>inline code</code>" in markdown_html
+            and "math-inline" in markdown_html and "math-frac" in markdown_html
+            and "math-display" in markdown_html
+            and '<img class="md-image" src="/api/docs/%d/image"' % image_id in markdown_html
+            and "&lt;script&gt;" in markdown_html
+            and "<script>" not in markdown_html,
+            markdown_html,
+        )
+        status, live = request(
+            base,
+            "POST",
+            "/api/markdown/render",
+            {"text": "# 实时预览\n\n**未保存**\n\n![图](/api/docs/%d/image)" % image_id},
+        )
+        check(
+            "未保存 Markdown 可实时渲染",
+            status == 200 and "<h1>实时预览</h1>" in live.get("html", "")
+            and "<strong>未保存</strong>" in live.get("html", "")
+            and '<img class="md-image" src="/api/docs/%d/image"' % image_id in live.get("html", ""),
+            live,
+        )
 
         # ---------------------------------------------------- 搜索
         def search(query):
@@ -608,6 +988,69 @@ def main():
             status == 200 and any("财务报告" in item["name"] for item in result["results"]),
             [(item["name"], item["score"]) for item in result.get("results", [])],
         )
+        status, result = request(
+            base,
+            "GET",
+            "/api/search?q=" + urllib.parse.quote("说明") + "&limit=50&node_id=" + str(finance_id),
+        )
+        scoped_names = [item["name"] for item in result.get("results", [])]
+        check(
+            "搜索限定当前目录及子目录",
+            status == 200 and "说明.txt" in scoped_names and "说明.pdf" not in scoped_names
+            and all(finance_id in (item.get("path_ids") or [])
+                    for item in result.get("results", [])),
+            [(item["name"], item.get("path_ids")) for item in result.get("results", [])],
+        )
+        status, result = request(
+            base,
+            "GET",
+            "/api/search?q=" + urllib.parse.quote("说明") + "&limit=50&node_id=" + str(project_id),
+        )
+        scoped_names = [item["name"] for item in result.get("results", [])]
+        check(
+            "搜索范围不包含其他目录",
+            status == 200 and "说明.pdf" in scoped_names and "说明.txt" not in scoped_names,
+            [(item["name"], item.get("path_ids")) for item in result.get("results", [])],
+        )
+        status, result = request(
+            base,
+            "GET",
+            "/api/search?q=" + urllib.parse.quote("财务报告") + "&limit=50&node_id=" + str(project_id),
+        )
+        check(
+            "当前目录无匹配时返回空结果",
+            status == 200 and result.get("results") == [],
+            result.get("results"),
+        )
+        status, result = request(
+            base,
+            "GET",
+            "/api/search?q=" + urllib.parse.quote("说明") + "&limit=50&node_id=" + str(nested_id),
+        )
+        check(
+            "子目录结果不反向包含父目录",
+            status == 200 and result.get("results") == [],
+            result.get("results"),
+        )
+        status, result = request(
+            base,
+            "GET",
+            "/api/search?q=" + urllib.parse.quote("说明") + "&limit=50&node_id=0",
+        )
+        scoped_names = [item["name"] for item in result.get("results", [])]
+        check(
+            "根层级搜索覆盖全部子目录",
+            status == 200 and "说明.txt" in scoped_names and "说明.pdf" in scoped_names
+            and result.get("scope_node_id") == 0,
+            [(item["name"], item.get("path_ids")) for item in result.get("results", [])],
+        )
+        status, result = request(
+            base,
+            "GET",
+            "/api/search?q=" + urllib.parse.quote("说明")
+            + "&limit=50&node_id=999999",
+        )
+        check("搜索不存在的当前层级返回 404", status == 404, result)
         # FUZZ 方法独立的打分回归：连续命中 > 分段命中 > 中间插入字符；
         # 缺少查询字符的“设计方案”不再命中。
         class StubStore:
@@ -624,7 +1067,7 @@ def main():
                     for index, name in enumerate(names, 1)
                 ]
 
-            def iter_docs(self, batch_size=2000):
+            def iter_docs(self, batch_size=2000, scope_node_id=None):
                 return iter(self.rows)
 
             def node_paths(self, node_ids):
@@ -774,8 +1217,13 @@ def main():
             and pdf_body == pdf_bytes,
             (status, headers.get("Content-Type"), len(pdf_body)),
         )
-        status, _ = request(base, "GET", "/api/docs/%d/preview" % doc1["doc"]["id"])
-        check("非 docx/xlsx 预览被拒绝", status == 400)
+        status, txt_preview = request(base, "GET", "/api/docs/%d/preview" % doc1["doc"]["id"])
+        check(
+            "普通 txt 也可页面内预览",
+            status == 200 and txt_preview.get("kind") == "text"
+            and "SECRET-FINANCE-CONTENT" in txt_preview.get("html", ""),
+            txt_preview,
+        )
 
         status, opened = request(base, "POST", "/api/docs/%d/open" % doc1["doc"]["id"], {})
         check(

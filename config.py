@@ -7,6 +7,9 @@
 SUPPORTED_EXTENSIONS 控制系统接收的文件类型：所有上传、目录上传
 和监控扫描都会按这个列表过滤，没有扩展名的文件一律忽略。
 隐藏文件/目录、WPS/Office 临时文件始终会被跳过。
+图片扩展名（jpg/png/gif/webp/bmp/svg/ico/tiff 等）会以明文保存到
+data/vault/images/，其余文件仍然加密保存。Markdown 编辑器插入的图片
+单独保存到全局 data/assets/，按 SHA-256 去重，不出现在目录和搜索中。
 
 SHOW_SEARCH_SCORE 控制搜索结果中是否显示相关度分数，默认 True。
 
