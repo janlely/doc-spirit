@@ -41,6 +41,7 @@ const state = {
   preserveStructure: true,
   browseNodes: [],
   browseDocs: [],
+  searchResults: [],
   batchMode: false,
   batchSelection: new Map(),
   docExtensions: DEFAULT_DOC_EXTENSIONS.slice(),
@@ -388,14 +389,15 @@ function confirmDialog(title, message, okText, danger) {
 }
 
 /* ---------------------------------------------------------------- 层级选择器 */
-const pickerState = { resolve: null, selectedId: 0, selectedPath: [], cache: new Map() };
+const pickerState = { resolve: null, selectedId: 0, selectedPath: [], cache: new Map(), lockedIds: new Set() };
 
-function pickNode(initialId, initialPath, title) {
+function pickNode(initialId, initialPath, title, options = {}) {
   return new Promise((resolve) => {
     pickerState.resolve = resolve;
     pickerState.selectedId = initialId || 0;
     pickerState.selectedPath = (initialPath || []).slice();
     pickerState.cache = new Map();
+    pickerState.lockedIds = new Set(options.lockedIds || []);
     $('#pickerTitle').textContent = title || '选择目标层级';
     updatePickerCurrent();
     $('#picker').classList.remove('hidden');
@@ -502,8 +504,9 @@ async function renderPickerTree() {
 }
 
 function pickerRow(node, path) {
+  const locked = pickerState.lockedIds.has(node.id);
   const row = document.createElement('div');
-  row.className = 'picker-row';
+  row.className = 'picker-row' + (locked ? ' locked' : '');
   row.dataset.id = node.id;
   if (node.id === pickerState.selectedId) row.classList.add('selected');
   const caret = document.createElement('span');
@@ -513,7 +516,17 @@ function pickerRow(node, path) {
   label.className = 'tree-label';
   label.textContent = node.name;
   row.append(caret, label);
-  row.addEventListener('click', () => pickerSelect(node.id, path));
+  row.addEventListener('click', () => {
+    if (locked) {
+      toast('该文件夹已被选为批量操作项目，不能作为目标层级。', true);
+      return;
+    }
+    pickerSelect(node.id, path);
+  });
+  if (locked) {
+    row.title = '已选中的批量操作项目，不能作为目标';
+    return row;
+  }
   if (node.has_children) {
     const children = document.createElement('ul');
     children.className = 'picker-children hidden';
@@ -549,6 +562,10 @@ async function renderPickerNodes(nodes, container, parentPath) {
 $('#pickerClose').addEventListener('click', () => closePicker(null));
 $('#pickerCancel').addEventListener('click', () => closePicker(null));
 $('#pickerOk').addEventListener('click', () => {
+  if (pickerState.lockedIds.has(pickerState.selectedId)) {
+    toast('该文件夹已被选为批量操作项目，不能作为目标层级。', true);
+    return;
+  }
   closePicker({ id: pickerState.selectedId, path: pickerState.selectedPath });
 });
 $('#pickerNewBtn').addEventListener('click', () => {
@@ -584,6 +601,11 @@ function updateSidebarActive() {
 }
 
 async function selectNode(nodeId) {
+  if (state.batchMode && nodeId && isBatchSelected('node', nodeId)) {
+    toast('文件夹「' + (state.batchSelection.get(batchKey('node', nodeId)) || {}).name +
+      '」已选中并在批量操作期间锁定；取消勾选后才能进入。', true);
+    return;
+  }
   state.mode = 'browse';
   state.query = '';
   state.node = nodeId || 0;
@@ -605,8 +627,6 @@ async function loadNode(nodeId) {
   state.path = data.path || [];
   state.browseNodes = data.nodes || [];
   state.browseDocs = data.docs || [];
-  state.batchMode = false;
-  state.batchSelection.clear();
   renderBreadcrumb();
   renderBrowseToolbar(data);
   renderDocs(state.browseNodes, state.browseDocs);
@@ -701,16 +721,26 @@ function renderBatchToolbar(tb) {
 function enterBatchMode() {
   state.batchMode = true;
   state.batchSelection.clear();
-  renderBrowseToolbar({ nodes: state.browseNodes, docs: state.browseDocs });
-  renderDocs(state.browseNodes, state.browseDocs);
+  if (state.mode === 'search' && state.query) {
+    renderSearch(state.query, state.searchResults || []);
+  } else {
+    renderBrowseToolbar({ nodes: state.browseNodes, docs: state.browseDocs });
+    renderDocs(state.browseNodes, state.browseDocs);
+  }
+  renderBatchTray();
 }
 
 function exitBatchMode() {
   if (!state.batchMode) return;
   state.batchMode = false;
   state.batchSelection.clear();
-  renderBrowseToolbar({ nodes: state.browseNodes, docs: state.browseDocs });
-  renderDocs(state.browseNodes, state.browseDocs);
+  if (state.mode === 'search' && state.query) {
+    doSearch(state.query);
+  } else {
+    renderBrowseToolbar({ nodes: state.browseNodes, docs: state.browseDocs });
+    renderDocs(state.browseNodes, state.browseDocs);
+  }
+  renderBatchTray();
 }
 
 function batchKey(type, id) {
@@ -721,24 +751,127 @@ function isBatchSelected(type, id) {
   return state.batchSelection.has(batchKey(type, id));
 }
 
-function toggleBatchSelection(type, item) {
+function currentPathIds() {
+  return state.path.map((node) => node.id);
+}
+
+function currentPathNames() {
+  return state.path.map((node) => node.name);
+}
+
+function currentViewBatchItems() {
+  if (state.mode === 'search') {
+    return (state.searchResults || []).map((result) => ({
+      type: 'doc',
+      item: result,
+      pathIds: result.path_ids || [],
+      location: result.path || [],
+    }));
+  }
+  const pathIds = currentPathIds();
+  const location = currentPathNames();
+  const items = [];
+  for (const node of state.browseNodes || []) {
+    items.push({ type: 'node', item: node, pathIds, location });
+  }
+  for (const doc of state.browseDocs || []) {
+    items.push({ type: 'doc', item: doc, pathIds, location });
+  }
+  return items;
+}
+
+function makeBatchEntry(type, item, pathIds, location) {
+  return {
+    type,
+    id: item.id,
+    name: item.name,
+    pathIds: (pathIds || []).slice(),
+    location: (location || []).slice(),
+  };
+}
+
+function selectedNodes() {
+  const nodes = new Map();
+  for (const entry of state.batchSelection.values()) {
+    if (entry.type === 'node') nodes.set(entry.id, entry.name);
+  }
+  return nodes;
+}
+
+function selectedNodeIds() {
+  return [...selectedNodes().keys()];
+}
+
+function batchSelectionConflict(type, item, pathIds) {
+  const nodes = selectedNodes();
+  const ancestorId = (pathIds || []).find((id) => nodes.has(id));
+  if (ancestorId) {
+    return { kind: 'inside', name: nodes.get(ancestorId) };
+  }
+  if (type === 'node') {
+    for (const entry of state.batchSelection.values()) {
+      if ((entry.pathIds || []).includes(item.id)) {
+        return { kind: 'contains', name: entry.name, entryType: entry.type };
+      }
+    }
+  }
+  return null;
+}
+
+function batchConflictMessage(type, conflict) {
+  if (!conflict) return '';
+  const subject = type === 'node' ? '该文件夹' : '该文档';
+  if (conflict.kind === 'inside') {
+    return subject + '位于已选文件夹「' + conflict.name + '」内，不能重复选择。';
+  }
+  return '该文件夹包含已选' + (conflict.entryType === 'node' ? '文件夹' : '文档') +
+    '「' + conflict.name + '」，不能重复选择。';
+}
+
+function refreshSearchAfterNodeChange() {
+  if (state.mode === 'search' && state.query) doSearch(state.query);
+}
+
+function toggleBatchSelection(type, item, pathIds, location) {
   const key = batchKey(type, item.id);
   if (state.batchSelection.has(key)) {
+    const removed = state.batchSelection.get(key);
     state.batchSelection.delete(key);
-  } else {
-    state.batchSelection.set(key, { type, id: item.id, name: item.name });
+    updateBatchSelectionUI();
+    if (removed && removed.type === 'node') refreshSearchAfterNodeChange();
+    return;
   }
+  const conflict = batchSelectionConflict(type, item, pathIds);
+  if (conflict) {
+    toast(batchConflictMessage(type, conflict), true);
+    return;
+  }
+  state.batchSelection.set(key, makeBatchEntry(type, item, pathIds, location));
   updateBatchSelectionUI();
 }
 
 function selectAllBatch(checked) {
-  state.batchSelection.clear();
+  const items = currentViewBatchItems();
   if (checked) {
-    for (const node of state.browseNodes) {
-      state.batchSelection.set(batchKey('node', node.id), { type: 'node', id: node.id, name: node.name });
+    let skipped = 0;
+    for (const entry of items) {
+      const key = batchKey(entry.type, entry.item.id);
+      if (state.batchSelection.has(key)) continue;
+      if (batchSelectionConflict(entry.type, entry.item, entry.pathIds)) {
+        skipped += 1;
+        continue;
+      }
+      state.batchSelection.set(
+        key,
+        makeBatchEntry(entry.type, entry.item, entry.pathIds, entry.location)
+      );
     }
-    for (const doc of state.browseDocs) {
-      state.batchSelection.set(batchKey('doc', doc.id), { type: 'doc', id: doc.id, name: doc.name });
+    if (skipped) {
+      toast('已跳过 ' + skipped + ' 项：与已选文件夹存在包含关系', true);
+    }
+  } else {
+    for (const entry of items) {
+      state.batchSelection.delete(batchKey(entry.type, entry.item.id));
     }
   }
   updateBatchSelectionUI();
@@ -750,24 +883,147 @@ function updateBatchSelectionUI() {
     row.classList.toggle('batch-selected', selected);
     const check = row.querySelector('.batch-check');
     if (check) check.checked = selected;
+    if (row.dataset.batchType === 'node') {
+      row.classList.toggle('batch-locked', selected);
+      const icon = row.querySelector('.doc-icon');
+      if (icon) icon.textContent = selected ? '锁' : 'DIR';
+      const meta = row.querySelector('.doc-meta');
+      if (meta) {
+        meta.textContent = selected
+          ? '已选中 · 批量操作期间锁定'
+          : (row.dataset.hasChildren === '1' ? '文件夹' : '空文件夹');
+      }
+      const enter = row.querySelector('.batch-enter-btn');
+      if (enter) {
+        enter.disabled = selected;
+        enter.textContent = selected ? '已锁定' : '进入';
+        enter.title = selected ? '该文件夹已选中，批量操作期间不能进入' : '进入此文件夹';
+      }
+    }
   });
   updateBatchToolbar();
 }
 
 function updateBatchToolbar() {
-  const total = (state.browseNodes || []).length + (state.browseDocs || []).length;
+  const visible = currentViewBatchItems();
+  const total = visible.length;
   const count = state.batchSelection.size;
+  const visibleSelected = visible.filter((entry) =>
+    state.batchSelection.has(batchKey(entry.type, entry.item.id))
+  ).length;
+  const scope = state.mode === 'search' ? '当前结果' : '当前目录';
   const hint = $('#batchCount');
-  if (hint) hint.textContent = '已选 ' + count + ' / ' + total + ' 项';
+  if (hint) hint.textContent = '已选 ' + count + ' 项 · ' + scope + ' ' + total + ' 项';
   const selectAll = $('#batchSelectAll');
   if (selectAll) {
-    selectAll.checked = total > 0 && count === total;
-    selectAll.indeterminate = count > 0 && count < total;
+    selectAll.disabled = total === 0;
+    selectAll.checked = total > 0 && visibleSelected === total;
+    selectAll.indeterminate = visibleSelected > 0 && visibleSelected < total;
   }
   const moveBtn = $('#batchMoveBtn');
   if (moveBtn) moveBtn.disabled = count === 0;
   const deleteBtn = $('#batchDeleteBtn');
   if (deleteBtn) deleteBtn.disabled = count === 0;
+  renderBatchTray();
+}
+
+function renderBatchTray() {
+  const tray = $('#batchTray');
+  if (!tray) return;
+  tray.classList.toggle('hidden', !state.batchMode);
+  tray.innerHTML = '';
+  if (!state.batchMode) return;
+  const entries = [...state.batchSelection.values()];
+  const nodeCount = entries.filter((entry) => entry.type === 'node').length;
+  const docCount = entries.length - nodeCount;
+
+  const info = document.createElement('div');
+  info.className = 'batch-tray-info';
+  const strong = document.createElement('strong');
+  strong.textContent = entries.length ? '已选 ' + entries.length + ' 项' : '批量选择中';
+  const note = document.createElement('span');
+  if (entries.length) {
+    note.textContent = nodeCount + ' 个文件夹 · ' + docCount +
+      ' 个文档；切换目录或搜索不会丢失选择' +
+      (nodeCount ? '，已选文件夹已锁定。' : '。');
+  } else {
+    note.textContent = '点击项目勾选；切换目录或搜索不会丢失已选内容。';
+  }
+  info.append(strong, note);
+
+  const actions = document.createElement('div');
+  actions.className = 'batch-tray-actions';
+  const viewBtn = document.createElement('button');
+  viewBtn.type = 'button';
+  viewBtn.className = 'ghost';
+  viewBtn.textContent = '查看已选';
+  viewBtn.disabled = entries.length === 0;
+  viewBtn.addEventListener('click', openBatchSelectionDialog);
+  const clearBtn = document.createElement('button');
+  clearBtn.type = 'button';
+  clearBtn.className = 'ghost';
+  clearBtn.textContent = '清空';
+  clearBtn.disabled = entries.length === 0;
+  clearBtn.addEventListener('click', () => {
+    const hadSelectedNodes = entries.some((entry) => entry.type === 'node');
+    state.batchSelection.clear();
+    updateBatchSelectionUI();
+    if (hadSelectedNodes) refreshSearchAfterNodeChange();
+  });
+  actions.append(viewBtn, clearBtn);
+  tray.append(info, actions);
+}
+
+function openBatchSelectionDialog() {
+  const body = document.createElement('div');
+  body.className = 'batch-selection-list';
+  const render = () => {
+    body.innerHTML = '';
+    const entries = [...state.batchSelection.entries()];
+    if (!entries.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '还没有选择任何项目。';
+      body.appendChild(empty);
+      return;
+    }
+    for (const [key, entry] of entries) {
+      const row = document.createElement('div');
+      row.className = 'batch-selection-item';
+      const kind = document.createElement('span');
+      kind.className = 'batch-selection-kind';
+      kind.textContent = entry.type === 'node' ? '文件夹' : '文档';
+      const main = document.createElement('div');
+      main.className = 'batch-selection-main';
+      const name = document.createElement('div');
+      name.className = 'batch-selection-name';
+      name.textContent = entry.name;
+      const path = document.createElement('div');
+      path.className = 'batch-selection-path';
+      path.textContent = entry.location && entry.location.length
+        ? entry.location.join(' / ')
+        : '全部文档';
+      main.append(name, path);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'danger-ghost';
+      remove.textContent = '移除';
+      remove.addEventListener('click', () => {
+        state.batchSelection.delete(key);
+        updateBatchSelectionUI();
+        render();
+        if (entry.type === 'node') refreshSearchAfterNodeChange();
+      });
+      row.append(kind, main, remove);
+      body.appendChild(row);
+    }
+  };
+  render();
+  openModal({
+    title: '已选项目',
+    body,
+    footer: [{ label: '关闭', kind: 'ghost', onClick: () => true }],
+  });
 }
 
 function reportBatchResult(action, success, failures) {
@@ -786,7 +1042,12 @@ function reportBatchResult(action, success, failures) {
 async function batchMove() {
   const items = [...state.batchSelection.values()];
   if (!items.length) { toast('请先选择要移动的项目', true); return; }
-  const picked = await pickNode(state.node, state.path.map((node) => node.name), '批量移动到');
+  const picked = await pickNode(
+    state.node,
+    state.path.map((node) => node.name),
+    '批量移动到',
+    { lockedIds: selectedNodeIds() }
+  );
   if (!picked) return;
   if ((picked.id || 0) === (state.node || 0)) {
     toast('目标与当前目录相同');
@@ -853,6 +1114,7 @@ function renderDocs(nodes, docs) {
   const list = $('#list');
   list.innerHTML = '';
   list.classList.toggle('batch-mode', state.batchMode);
+  renderBatchTray();
   if (!nodes.length && !docs.length) {
     const empty = document.createElement('div');
     empty.className = 'empty';
@@ -864,7 +1126,7 @@ function renderDocs(nodes, docs) {
   for (const doc of docs) list.appendChild(docRow(doc));
 }
 
-function addBatchCheck(row, type, item) {
+function addBatchCheck(row, type, item, pathIds, location) {
   const key = batchKey(type, item.id);
   const check = document.createElement('input');
   check.type = 'checkbox';
@@ -872,19 +1134,33 @@ function addBatchCheck(row, type, item) {
   check.checked = state.batchSelection.has(key);
   check.title = '选择 ' + item.name;
   check.addEventListener('click', (event) => event.stopPropagation());
-  check.addEventListener('change', () => toggleBatchSelection(type, item));
+  check.addEventListener('change', () => {
+    if (state.mode === 'search') {
+      toggleBatchSelection(type, item, item.path_ids || [], item.path || []);
+    } else {
+      toggleBatchSelection(
+        type,
+        item,
+        pathIds || currentPathIds(),
+        location || currentPathNames()
+      );
+    }
+  });
   row.dataset.batchKey = key;
+  row.dataset.batchType = type;
   row.classList.toggle('batch-selected', check.checked);
   row.insertBefore(check, row.firstChild);
 }
 
 function folderRow(node) {
+  const lockedInBatch = state.batchMode && isBatchSelected('node', node.id);
   const row = document.createElement('div');
-  row.className = 'folder-row';
+  row.className = 'folder-row' + (lockedInBatch ? ' batch-locked' : '');
   row.dataset.id = node.id;
+  row.dataset.hasChildren = node.has_children ? '1' : '0';
   const icon = document.createElement('div');
   icon.className = 'doc-icon';
-  icon.textContent = 'DIR';
+  icon.textContent = lockedInBatch ? '锁' : 'DIR';
   const main = document.createElement('div');
   main.className = 'doc-main';
   const name = document.createElement('div');
@@ -892,7 +1168,9 @@ function folderRow(node) {
   name.textContent = node.name;
   const meta = document.createElement('div');
   meta.className = 'doc-meta';
-  meta.textContent = node.has_children ? '文件夹' : '空文件夹';
+  meta.textContent = lockedInBatch
+    ? '已选中 · 批量操作期间锁定'
+    : (node.has_children ? '文件夹' : '空文件夹');
   main.append(name, meta);
   const actions = document.createElement('div');
   actions.className = 'row-actions';
@@ -907,11 +1185,30 @@ function folderRow(node) {
   });
   actions.appendChild(more);
   row.append(icon, main, actions);
-  if (state.batchMode) addBatchCheck(row, 'node', node);
+  if (state.batchMode) {
+    const enter = document.createElement('button');
+    enter.type = 'button';
+    enter.className = 'row-btn batch-enter-btn';
+    enter.textContent = lockedInBatch ? '已锁定' : '进入';
+    enter.disabled = lockedInBatch;
+    enter.title = lockedInBatch
+      ? '该文件夹已选中，批量操作期间不能进入'
+      : '进入此文件夹';
+    enter.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (isBatchSelected('node', node.id)) {
+        toast('该文件夹已选中并在批量操作期间锁定；取消勾选后才能进入。', true);
+        return;
+      }
+      selectNode(node.id);
+    });
+    row.appendChild(enter);
+    addBatchCheck(row, 'node', node);
+  }
   row.addEventListener('click', (event) => {
     if (state.batchMode) {
-      if (event.target.closest('.batch-check')) return;
-      toggleBatchSelection('node', node);
+      if (event.target.closest('.batch-check') || event.target.closest('button')) return;
+      toggleBatchSelection('node', node, currentPathIds(), currentPathNames());
       return;
     }
     selectNode(node.id);
@@ -999,8 +1296,8 @@ function docRow(doc) {
   if (state.batchMode) addBatchCheck(row, 'doc', doc);
   row.addEventListener('click', (event) => {
     if (!state.batchMode) return;
-    if (event.target.closest('.batch-check')) return;
-    toggleBatchSelection('doc', doc);
+    if (event.target.closest('.batch-check') || event.target.closest('button')) return;
+    toggleBatchSelection('doc', doc, currentPathIds(), currentPathNames());
   });
   row.addEventListener('contextmenu', (event) => {
     event.preventDefault();
@@ -1231,12 +1528,13 @@ searchInput.addEventListener('input', () => {
 
 async function doSearch(query) {
   const seq = ++state.searchSeq;
-  state.batchMode = false;
-  state.batchSelection.clear();
   state.mode = 'search';
   state.query = query;
+  const excluded = selectedNodeIds();
+  let url = '/api/search?q=' + encodeURIComponent(query) + '&limit=100';
+  if (excluded.length) url += '&exclude_nodes=' + excluded.join(',');
   try {
-    const data = await api('/api/search?q=' + encodeURIComponent(query) + '&limit=100');
+    const data = await api(url);
     if (seq !== state.searchSeq || state.mode !== 'search' || state.query !== query) return;
     renderSearch(query, data.results || []);
     updateSidebarActive();
@@ -1246,6 +1544,7 @@ async function doSearch(query) {
 }
 
 function renderSearch(query, results) {
+  state.searchResults = results;
   const wrap = $('#breadcrumb');
   wrap.innerHTML = '';
   const title = document.createElement('span');
@@ -1259,22 +1558,30 @@ function renderSearch(query, results) {
     $('#searchInput').value = '';
     loadNode(state.node);
   }));
-  const spacer = document.createElement('span');
-  spacer.className = 'spacer';
-  tb.appendChild(spacer);
-  const hint = document.createElement('span');
-  hint.className = 'hint';
-  hint.textContent = '点击路径可跳转到所在层级';
-  tb.appendChild(hint);
+  if (state.batchMode) {
+    renderBatchToolbar(tb);
+  } else {
+    if (results.length) {
+      tb.appendChild(toolbarButton('批量操作', 'ghost', enterBatchMode));
+    }
+    const spacer = document.createElement('span');
+    spacer.className = 'spacer';
+    tb.appendChild(spacer);
+    const hint = document.createElement('span');
+    hint.className = 'hint';
+    hint.textContent = '点击路径可跳转到所在层级';
+    tb.appendChild(hint);
+  }
 
   const list = $('#list');
-  list.classList.remove('batch-mode');
+  list.classList.toggle('batch-mode', state.batchMode);
   list.innerHTML = '';
   if (!results.length) {
     const empty = document.createElement('div');
     empty.className = 'empty';
     empty.textContent = '没有找到匹配的文档。可以尝试更短的关键词，或允许少量错别字。';
     list.appendChild(empty);
+    renderBatchTray();
     return;
   }
   const terms = query.split(/\s+/).filter(Boolean);
@@ -1308,8 +1615,17 @@ function renderSearch(query, results) {
       row.classList.add('no-score');
       row.append(name, path, resultActions);
     }
+    if (state.batchMode) {
+      addBatchCheck(row, 'doc', result, result.path_ids || [], result.path || []);
+      row.addEventListener('click', (event) => {
+        if (!state.batchMode) return;
+        if (event.target.closest('.batch-check') || event.target.closest('button')) return;
+        toggleBatchSelection('doc', result, result.path_ids || [], result.path || []);
+      });
+    }
     list.appendChild(row);
   }
+  renderBatchTray();
 }
 
 function matchRanges(lower, needle) {
@@ -2161,6 +2477,7 @@ async function openEditSessionsDialog() {
 async function openTaskView(watchId) {
   state.batchMode = false;
   state.batchSelection.clear();
+  renderBatchTray();
   state.mode = 'tasks';
   state.watchFilter = watchId === undefined ? state.watchFilter : watchId;
   $('#searchInput').value = '';

@@ -137,7 +137,7 @@ class SearchEngine:
         self.store = store
         self.method = normalize_search_method(method)
 
-    def search(self, query, limit=50):
+    def search(self, query, limit=50, exclude_node_ids=None):
         text = (query or "").strip()
         if not text:
             return {"query": text, "results": []}
@@ -145,38 +145,50 @@ class SearchEngine:
         if not terms:
             return {"query": text, "results": []}
 
+        excluded = self.store.descendant_node_ids(exclude_node_ids or [])
         if self.method == "FUZZ":
-            scored = self._fuzz_search(terms, limit)
+            scored = self._fuzz_search(terms, limit, excluded)
         else:
-            scored = self._recall_sort_search(text, terms, limit)
+            scored = self._recall_sort_search(text, terms, limit, excluded)
 
-        paths = self.store.node_paths(row["node_id"] for _, row in scored)
+        node_ids = [row["node_id"] for _, row in scored]
+        paths = self.store.node_paths(node_ids)
+        path_ids = self.store.node_id_paths(node_ids)
         results = []
         for score, row in scored:
+            node_id = row["node_id"]
             results.append(
                 {
                     "id": row["id"],
-                    "node_id": row["node_id"],
+                    "node_id": node_id,
                     "name": row["name"],
                     "ext": row["ext"] or "",
                     "size": row["size"],
-                    "path": paths.get(row["node_id"], []) if row["node_id"] else [],
+                    "path": paths.get(node_id, []) if node_id else [],
+                    "path_ids": path_ids.get(node_id, []) if node_id else [],
                     "score": int(round(min(score, 1.0) * 100)),
                 }
             )
         return {"query": text, "results": results}
 
-    def _recall_sort_search(self, text, terms, limit):
+    def _recall_sort_search(self, text, terms, limit, excluded=None):
+        excluded = excluded or set()
+
+        def visible(rows):
+            if not excluded:
+                return rows
+            return [row for row in rows if row["node_id"] not in excluded]
+
         rows = []
         if all(len(term) >= 3 for term in terms):
             match = " AND ".join(
                 '"' + term.replace('"', '""') + '"' for term in terms
             )
-            rows = self.store.fts_candidates(match)
+            rows = visible(self.store.fts_candidates(match))
         if not rows:
-            rows = self.store.like_candidates(terms)
+            rows = visible(self.store.like_candidates(terms))
         if not rows:
-            rows = self._fuzzy_recall(terms)
+            rows = visible(self._fuzzy_recall(terms))
 
         scored = []
         for row in rows:
@@ -186,10 +198,12 @@ class SearchEngine:
         scored.sort(key=lambda item: item[0], reverse=True)
         return scored[:limit]
 
-    def _fuzz_search(self, terms, limit):
+    def _fuzz_search(self, terms, limit, excluded=None):
         lower_terms = [term.lower() for term in terms]
         scored = []
         for row in self.store.iter_docs():
+            if excluded and row["node_id"] in excluded:
+                continue
             name = row["name"].lower()
             term_scores = []
             for term in lower_terms:

@@ -48,7 +48,7 @@ WATCH_DIRS = [
 # 如果需要接收图片、压缩包等，把扩展名加到这里即可。
 # 隐藏文件/目录、WPS/Office 临时文件（~$、.tmp、.bak 等）始终会被跳过。
 # 搜索结果中是否显示相关度分数。设为 False 后只显示文件名、路径和操作按钮。
-SHOW_SEARCH_SCORE = True
+SHOW_SEARCH_SCORE = False
 
 # 搜索方法：
 #   RECALL_SORT - 当前方法，FTS/LIKE 召回 + difflib 模糊重排，支持错字容错

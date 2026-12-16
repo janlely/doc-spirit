@@ -400,7 +400,8 @@ def main():
             status == 200 and b"Doc Spirit" in html and b'id="watchBtn"' in html
             and b'id="watchMenu"' in html and b'id="taskBadge"' in html and b'id="picker"' in html
             and b'id="pickerNewBtn"' in html and b'id="pickerNewRow"' in html
-            and b'id="editBtn"' in html and b'id="editBadge"' in html,
+            and b'id="editBtn"' in html and b'id="editBadge"' in html
+            and b'id="batchTray"' in html,
         )
         status, js = request(base, "GET", "/app.js")
         check("独立 app.js 可访问", status == 200 and b"function openUploadDialog" in js and b"function enterBatchMode" in js and b"function docActionButtons" in js and b"function openEditSessionsDialog" in js and b"back-crumb" in js and b"boot()" in js)
@@ -409,12 +410,26 @@ def main():
             "非连续关键词高亮已接入前端",
             b"function matchRanges" in js and b"Array.from(needle)" in js,
         )
+        check(
+            "批量选择跨目录 / 搜索状态已接入前端",
+            b"function currentViewBatchItems" in js and b"batch-enter-btn" in js
+            and b"exclude_nodes" in js and b"function openBatchSelectionDialog" in js,
+        )
+        check(
+            "搜索结果页可进入批量模式",
+            b"if (results.length)" in js
+            and b"toolbarButton('\xe6\x89\xb9\xe9\x87\x8f\xe6\x93\x8d\xe4\xbd\x9c', 'ghost', enterBatchMode)" in js,
+        )
         check("PPTX / WPS 预览入口已接入前端", b"pptx" in js and b"wps" in js and b"dps" in js)
         status, css = request(base, "GET", "/style.css")
         check("独立 style.css 可访问", status == 200 and b"--accent" in css and b"scrollbar-width:none" in css)
         check(
             "搜索高亮使用独立强调色",
             b"--mark-bg" in css and b"background:var(--mark-bg)" in css,
+        )
+        check(
+            "批量选择托盘与目录锁定样式已接入",
+            b".batch-tray" in css and b".folder-row.batch-locked" in css,
         )
         status, _ = request(base, "GET", "/../server.py")
         check("路径穿越被拒绝", status == 404)
@@ -615,6 +630,12 @@ def main():
             def node_paths(self, node_ids):
                 return {}
 
+            def node_id_paths(self, node_ids):
+                return {}
+
+            def descendant_node_ids(self, node_ids):
+                return set()
+
         fuzz_names = [
             "2023年数据中心建设实施方案V2.docx",
             "设计方案.docx",
@@ -642,10 +663,39 @@ def main():
             "搜索结果包含完整层级路径",
             status == 200
             and any(
-                item["name"] == "说明.txt" and item["path"][-2:] == ["财务", "往来"]
+                item["name"] == "说明.txt"
+                and item["path"][-2:] == ["财务", "往来"]
+                and finance_id in (item.get("path_ids") or [])
                 for item in result["results"]
             ),
-            [(item["name"], item["path"]) for item in result.get("results", [])],
+            [(item["name"], item["path"], item.get("path_ids")) for item in result.get("results", [])],
+        )
+        status, result = request(
+            base,
+            "GET",
+            "/api/search?q=" + urllib.parse.quote("财务报告")
+            + "&limit=50&exclude_nodes=" + str(finance_id),
+        )
+        check(
+            "搜索可通过 exclude_nodes 排除已选文件夹",
+            status == 200 and result.get("results") == [],
+            result.get("results"),
+        )
+        status, result = request(
+            base,
+            "GET",
+            "/api/search?q=" + urllib.parse.quote("说明")
+            + "&limit=50&exclude_nodes=" + str(finance_id),
+        )
+        check(
+            "排除文件夹时保留其他目录的结果",
+            status == 200
+            and result.get("results")
+            and all(
+                finance_id not in (item.get("path_ids") or [])
+                for item in result.get("results", [])
+            ),
+            [(item["name"], item.get("path_ids")) for item in result.get("results", [])],
         )
 
         # ---------------------------------------------------- 预览 / 打开

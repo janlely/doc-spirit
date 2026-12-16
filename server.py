@@ -43,7 +43,7 @@ from search import SearchEngine, normalize_search_method
 from store import SourceChangedError, Store
 
 APP_NAME = "Doc Spirit"
-APP_VERSION = "0.9.6"
+APP_VERSION = "0.9.8"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
 
@@ -1054,7 +1054,7 @@ def _static_path(url_path):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DocSpirit/0.9.6"
+    server_version = "DocSpirit/0.9.8"
 
     def log_message(self, fmt, *args):
         if args and str(args[0]).startswith(("4", "5")):
@@ -1228,7 +1228,18 @@ class Handler(BaseHTTPRequestHandler):
                 limit = max(1, min(int(raw_limit), 200))
             except ValueError:
                 limit = 50
-            self._json(200, app.search.search(text, limit))
+            exclude_node_ids = set()
+            for raw_id in (query.get("exclude_nodes") or [""])[0].split(","):
+                raw_id = raw_id.strip()
+                if not raw_id:
+                    continue
+                try:
+                    node_id = int(raw_id)
+                except ValueError:
+                    continue
+                if node_id > 0:
+                    exclude_node_ids.add(node_id)
+            self._json(200, app.search.search(text, limit, exclude_node_ids))
             return
 
         match = API_NODE.match(path)

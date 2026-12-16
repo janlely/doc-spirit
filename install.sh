@@ -40,6 +40,7 @@ mkdir -p "$INSTALL_DIR"
 COPY_ITEMS=(
     server.py cipher.py store.py search.py preview.py dep_check.py
     run.sh README.md
+    config.py
     web
     tests
     scripts
@@ -83,11 +84,7 @@ info "安装 systemd 用户服务…"
 
 mkdir -p "$SYSTEMD_DIR"
 
-# 复制服务文件并替换路径
-sed \
-    -e 's|%h/doc-spirit|%h/.doc-spirit|g' \
-    -e 's|WorkingDirectory=.*|WorkingDirectory=%h/.doc-spirit|' \
-    "$SERVICE_SRC" > "$SYSTEMD_DIR/doc-spirit.service"
+cp $SERVICE_SRC $SYSTEMD_DIR
 
 info "服务文件已写入 $SYSTEMD_DIR/doc-spirit.service"
 

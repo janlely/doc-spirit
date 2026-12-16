@@ -564,6 +564,22 @@ class Store:
                 result[node_id] = [n["name"] for n in self._node_path_locked(node_id)]
         return result
 
+    def node_id_paths(self, node_ids):
+        """返回每个层级从根到自身的 id 路径，供前端判断祖先关系。"""
+        result = {}
+        with self.lock:
+            for node_id in set(n for n in node_ids if n):
+                result[node_id] = [n["id"] for n in self._node_path_locked(node_id)]
+        return result
+
+    def descendant_node_ids(self, node_ids):
+        """返回这些层级及其全部后代层级 id，用于搜索时排除已选文件夹。"""
+        result = set()
+        with self.lock:
+            for node_id in set(n for n in node_ids if n):
+                result.update(self._descendant_ids_locked(node_id))
+        return result
+
     def _has_children_locked(self, node_id):
         row = self.conn.execute(
             "SELECT 1 FROM nodes WHERE parent_id=? "
