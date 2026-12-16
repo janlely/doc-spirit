@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -26,6 +27,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from search import SearchEngine, normalize_search_method  # noqa: E402
 
 
 def free_port():
@@ -100,6 +104,17 @@ def wait_ready(base, timeout=15.0):
     return False
 
 
+def wait_active_edits(base, expected=0, timeout=15.0):
+    deadline = time.time() + timeout
+    info = {}
+    while time.time() < deadline:
+        status, info = request(base, "GET", "/api/status", timeout=3)
+        if status == 200 and (info.get("active_edits") or 0) == expected:
+            return True, info
+        time.sleep(0.1)
+    return False, info
+
+
 def wait_job(base, job_id, timeout=60.0):
     deadline = time.time() + timeout
     last = None
@@ -111,6 +126,70 @@ def wait_job(base, job_id, timeout=60.0):
                 return info
         time.sleep(0.1)
     return last or {"status": "timeout"}
+
+
+def run_fuzz_config_test(failures):
+    """用独立服务验证 SERACH_METHOD=FUZZ 的配置解析与 API 行为。"""
+    work = Path(tempfile.mkdtemp(prefix="docspirit-fuzz-test-"))
+    data_dir = work / "data"
+    config_path = work / "config.py"
+    config_path.write_text(
+        "WATCH_DIRS = []\n"
+        "SUPPORTED_EXTENSIONS = ['.txt']\n"
+        "SERACH_METHOD = 'FUZZ'\n",
+        encoding="utf-8",
+    )
+    log_path = work / "server.log"
+    port = free_port()
+    base = "http://127.0.0.1:%d" % port
+    log = open(log_path, "wb")
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(ROOT / "server.py"),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "--data-dir", str(data_dir),
+            "--trash-dir", str(work / "trash"),
+            "--no-open",
+            "--config", str(config_path),
+        ],
+        cwd=str(ROOT),
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
+
+    def check(name, condition, detail=""):
+        print(("PASS  " if condition else "FAIL  ") + name + (("  " + str(detail)) if detail else ""))
+        if not condition:
+            failures.append(name)
+
+    try:
+        if not wait_ready(base):
+            check("FUZZ 配置服务启动", False, log_path.read_text(errors="replace"))
+            return
+        request(base, "POST", "/api/setup", {"password": "test123"})
+        upload(base, 0, "建设实施方案.txt", b"positive\n")
+        upload(base, 0, "设计方案.txt", b"negative\n")
+        status, info = request(base, "GET", "/api/status")
+        check("FUZZ 配置写入状态接口", info.get("search_method") == "FUZZ", info.get("search_method"))
+        status, result = request(
+            base, "GET", "/api/search?q=" + urllib.parse.quote("建设方案") + "&limit=50"
+        )
+        names = [item["name"] for item in result.get("results", [])]
+        check(
+            "SERACH_METHOD=FUZZ 走子序列搜索",
+            status == 200 and names == ["建设实施方案.txt"],
+            names,
+        )
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log.close()
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def make_docx(path):
@@ -169,6 +248,56 @@ def make_xlsx(path):
         archive.writestr("xl/worksheets/sheet1.xml", sheet)
 
 
+def make_pptx(path):
+    presentation = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst>'
+        "</p:presentation>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+        'Target="slides/slide1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+        'Target="slides/slide2.xml"/>'
+        "</Relationships>"
+    )
+    slide1 = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<p:cSld><p:spTree>"
+        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="标题"/><p:cNvSpPr/>'
+        '<p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+        "<p:txBody><a:p><a:r><a:rPr b=\"1\"/><a:t>PPTX 标题</a:t></a:r></a:p></p:txBody></p:sp>"
+        '<p:sp><p:nvSpPr><p:cNvPr id="3" name="正文"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        "<p:txBody><a:p><a:pPr><a:buChar char=\"•\"/></a:pPr>"
+        "<a:r><a:t>第一页正文</a:t></a:r></a:p>"
+        "<a:p><a:r><a:rPr b=\"1\" i=\"1\"/><a:t>加粗斜体</a:t></a:r></a:p></p:txBody></p:sp>"
+        "<p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody>"
+        "<a:p><a:r><a:t>单元格</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl>"
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+        "</p:spTree></p:cSld></p:sld>"
+    )
+    slide2 = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<p:cSld><p:spTree>"
+        '<p:sp><p:nvSpPr><p:cNvPr id="4" name="正文"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        "<p:txBody><a:p><a:r><a:t>第二页正文</a:t></a:r></a:p></p:txBody></p:sp>"
+        "</p:spTree></p:cSld></p:sld>"
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("ppt/presentation.xml", presentation)
+        archive.writestr("ppt/_rels/presentation.xml.rels", rels)
+        archive.writestr("ppt/slides/slide1.xml", slide1)
+        archive.writestr("ppt/slides/slide2.xml", slide2)
+
+
 def make_pdf(path):
     content = b"BT /F1 18 Tf 20 100 Td (PDF preview test) Tj ET\n"
     objects = [
@@ -211,7 +340,11 @@ def main():
         "{'path': %r, 'recursive': True, 'include_existing': False}, "
         "{'path': %r, 'recursive': True, 'include_existing': True}"
         "]\n"
-        "SUPPORTED_EXTENSIONS = ['.docx', '.txt', '.xlsx', '.pdf']\n"
+        "SUPPORTED_EXTENSIONS = ['.docx', '.txt', '.xlsx', '.pdf', '.pptx', '.wps', '.et', '.dps']\n"
+        "SHOW_SEARCH_SCORE = False\n"
+        "SERACH_METHOD = 'RECALL_SORT'\n"
+        "EDIT_MIN_SESSION_SECONDS = 3\n"
+        "EDIT_CLOSE_GRACE_SECONDS = 0.3\n"
         % (str(watch_dir), str(existing_watch)),
         encoding="utf-8",
     )
@@ -221,6 +354,8 @@ def main():
     make_xlsx(xlsx_path)
     pdf_path = work / "说明.pdf"
     make_pdf(pdf_path)
+    pptx_path = work / "演示.pptx"
+    make_pptx(pptx_path)
 
     log_path = work / "server.log"
     port = free_port()
@@ -264,12 +399,23 @@ def main():
             "首页与前端结构",
             status == 200 and b"Doc Spirit" in html and b'id="watchBtn"' in html
             and b'id="watchMenu"' in html and b'id="taskBadge"' in html and b'id="picker"' in html
-            and b'id="pickerNewBtn"' in html and b'id="pickerNewRow"' in html,
+            and b'id="pickerNewBtn"' in html and b'id="pickerNewRow"' in html
+            and b'id="editBtn"' in html and b'id="editBadge"' in html,
         )
         status, js = request(base, "GET", "/app.js")
-        check("独立 app.js 可访问", status == 200 and b"function openUploadDialog" in js and b"function enterBatchMode" in js and b"function docActionButtons" in js and b"boot()" in js)
+        check("独立 app.js 可访问", status == 200 and b"function openUploadDialog" in js and b"function enterBatchMode" in js and b"function docActionButtons" in js and b"function openEditSessionsDialog" in js and b"back-crumb" in js and b"boot()" in js)
+        check("搜索打分显示开关已接入前端", b"state.showSearchScore" in js and b"no-score" in js)
+        check(
+            "非连续关键词高亮已接入前端",
+            b"function matchRanges" in js and b"Array.from(needle)" in js,
+        )
+        check("PPTX / WPS 预览入口已接入前端", b"pptx" in js and b"wps" in js and b"dps" in js)
         status, css = request(base, "GET", "/style.css")
-        check("独立 style.css 可访问", status == 200 and b"--accent" in css)
+        check("独立 style.css 可访问", status == 200 and b"--accent" in css and b"scrollbar-width:none" in css)
+        check(
+            "搜索高亮使用独立强调色",
+            b"--mark-bg" in css and b"background:var(--mark-bg)" in css,
+        )
         status, _ = request(base, "GET", "/../server.py")
         check("路径穿越被拒绝", status == 404)
 
@@ -286,6 +432,12 @@ def main():
             ".docx" in extensions and ".txt" in extensions
             and ".xlsx" in extensions and ".pdf" in extensions and ".png" not in extensions,
             extensions,
+        )
+        check("状态接口返回搜索打分显示配置", info.get("show_search_score") is False)
+        check(
+            "状态接口返回搜索方法",
+            info.get("search_method") == "RECALL_SORT",
+            info.get("search_method"),
         )
 
         # ---------------------------------------------------- 层级
@@ -318,10 +470,34 @@ def main():
         )
         check("上传时自动创建目录结构", status == 200 and doc3["doc"]["node_id"] != finance_id, doc3)
         docx_bytes = docx_path.read_bytes()
+        pptx_bytes = pptx_path.read_bytes()
+        status, doc7 = upload(base, project_id, "演示.pptx", pptx_bytes)
+        check("上传 pptx", status == 200 and doc7["doc"]["ext"] == ".pptx", doc7)
+        pptx_id = doc7["doc"]["id"]
+        status, doc8 = upload(base, project_id, "兼容.wps", docx_bytes)
+        check("上传 OOXML 兼容的 wps", status == 200 and doc8["doc"]["ext"] == ".wps", doc8)
+        wps_docx_id = doc8["doc"]["id"]
+        status, doc9 = upload(base, project_id, "原生.wps", b"not a zip")
+        check("上传原生 wps", status == 200 and doc9["doc"]["ext"] == ".wps", doc9)
+        native_wps_id = doc9["doc"]["id"]
+        xlsx_bytes = xlsx_path.read_bytes()
+        status, doc10 = upload(base, project_id, "兼容.et", xlsx_bytes)
+        check("上传 OOXML 兼容的 et", status == 200 and doc10["doc"]["ext"] == ".et", doc10)
+        et_id = doc10["doc"]["id"]
+        status, doc11 = upload(base, project_id, "兼容.dps", pptx_bytes)
+        check("上传 OOXML 兼容的 dps", status == 200 and doc11["doc"]["ext"] == ".dps", doc11)
+        dps_id = doc11["doc"]["id"]
+        long_name = "一代增强系统-应用服务平台-数据应用分系统建设实施方案汇报-子系统更改模板.txt"
+        status, doc12 = upload(base, finance_id, long_name, "建设实施方案正文\n".encode("utf-8"))
+        check("上传长文件名样例", status == 200 and doc12["doc"]["name"] == long_name, doc12)
+        design_name = "面向仿真分析的数据治理与智能应用需求规格说明书与设计方案评审评审证明忆（公司级）.pdf"
+        status, doc_design = upload(
+            base, project_id, design_name, b"%PDF-1.4 design ranking fixture\n"
+        )
+        check("上传缺字对照样例", status == 200 and doc_design["doc"]["name"] == design_name, doc_design)
         status, doc4 = upload(base, project_id, "汇报.docx", docx_bytes)
         check("上传 docx", status == 200 and doc4["doc"]["ext"] == ".docx", doc4)
         docx_id = doc4["doc"]["id"]
-        xlsx_bytes = xlsx_path.read_bytes()
         status, doc5 = upload(base, project_id, "数据.xlsx", xlsx_bytes)
         check("上传 xlsx", status == 200 and doc5["doc"]["ext"] == ".xlsx", doc5)
         xlsx_id = doc5["doc"]["id"]
@@ -364,19 +540,19 @@ def main():
         child_names = sorted(node["name"] for node in tree["nodes"])
         check("上传后的子层级", child_names == ["2025", "往来"], child_names)
         finance_docs = [item["name"] for item in tree["docs"]]
-        check("上传后的文档列表", sorted(finance_docs) == ["2025年财务报告.txt", "说明.txt"], finance_docs)
+        check("上传后的文档列表", sorted(finance_docs) == sorted(["2025年财务报告.txt", "说明.txt", long_name]), finance_docs)
         status, info = request(base, "GET", "/api/status")
-        check("文档计数", info.get("docs") == 6, info.get("docs"))
+        check("文档计数", info.get("docs") == 13, info.get("docs"))
 
         # ---------------------------------------------------- 加密落盘
         vault_files = glob.glob(str(data_dir / "vault" / "*.dsp"))
-        needles = [b"SECRET-FINANCE-CONTENT", b"UNIQUE-MARKER-MD", b"PDF preview test", "财务报告".encode("utf-8"), "张三".encode("utf-8")]
+        needles = [b"SECRET-FINANCE-CONTENT", b"UNIQUE-MARKER-MD", b"PDF preview test", b"EDITED-BY-SYSTEM-APP", "财务报告".encode("utf-8"), "张三".encode("utf-8")]
         leak = False
         for path in vault_files:
             blob = open(path, "rb").read()
             if any(needle in blob for needle in needles) or not blob.startswith(b"DSP1"):
                 leak = True
-        check("保险库中无明文", len(vault_files) == 6 and not leak, len(vault_files))
+        check("保险库中无明文", len(vault_files) == 13 and not leak, len(vault_files))
 
         # ---------------------------------------------------- 搜索
         def search(query):
@@ -394,12 +570,73 @@ def main():
             status == 200 and any("财务" in item["name"] for item in result["results"]),
             [(item["name"], item["score"]) for item in result.get("results", [])],
         )
+        status, result = search("建设方案")
+        result_scores = {item["name"]: item["score"] for item in result.get("results", [])}
+        check(
+            "非连续关键词匹配",
+            status == 200 and long_name in result_scores,
+            [(item["name"], item["score"]) for item in result.get("results", [])],
+        )
+        check(
+            "非连续完整命中优先于缺字局部命中",
+            long_name in result_scores
+            and design_name in result_scores
+            and result_scores[long_name] > result_scores[design_name],
+            {
+                "建设实施方案": result_scores.get(long_name),
+                "设计方案": result_scores.get(design_name),
+            },
+        )
         status, result = search("财午报告")
         check(
             "difflib 错字容错",
             status == 200 and any("财务报告" in item["name"] for item in result["results"]),
             [(item["name"], item["score"]) for item in result.get("results", [])],
         )
+        # FUZZ 方法独立的打分回归：连续命中 > 分段命中 > 中间插入字符；
+        # 缺少查询字符的“设计方案”不再命中。
+        class StubStore:
+            def __init__(self, names):
+                self.rows = [
+                    {
+                        "id": index,
+                        "node_id": 0,
+                        "name": name,
+                        "ext": Path(name).suffix,
+                        "size": 0,
+                        "rank": None,
+                    }
+                    for index, name in enumerate(names, 1)
+                ]
+
+            def iter_docs(self, batch_size=2000):
+                return iter(self.rows)
+
+            def node_paths(self, node_ids):
+                return {}
+
+        fuzz_names = [
+            "2023年数据中心建设实施方案V2.docx",
+            "设计方案.docx",
+            "建设方案.docx",
+            "建设-方案.docx",
+        ]
+        fuzz_engine = SearchEngine(StubStore(fuzz_names), method="FUZZ")
+        status, fuzz_result = 200, fuzz_engine.search("建设方案", 50)
+        fuzz_scores = {item["name"]: item["score"] for item in fuzz_result["results"]}
+        check(
+            "FUZZ 子序列匹配与排序",
+            fuzz_scores.get("建设方案.docx") == 100
+            and fuzz_scores.get("建设-方案.docx", 0) > fuzz_scores.get("2023年数据中心建设实施方案V2.docx", 0)
+            and "设计方案.docx" not in fuzz_scores,
+            [(item["name"], item["score"]) for item in fuzz_result["results"]],
+        )
+        check(
+            "非法搜索方法回退默认值",
+            normalize_search_method("not-a-method") == "RECALL_SORT",
+            normalize_search_method("not-a-method"),
+        )
+
         status, result = search("说明")
         check(
             "搜索结果包含完整层级路径",
@@ -423,6 +660,47 @@ def main():
             and "单元格" in preview_html
             and "<w:" not in preview_html,
             preview_html[:120],
+        )
+        status, preview = request(base, "GET", "/api/docs/%d/preview" % pptx_id)
+        pptx_html = preview.get("html", "") if isinstance(preview, dict) else ""
+        check(
+            "pptx 页面内预览",
+            status == 200 and preview.get("kind") == "pptx"
+            and "PPTX 标题" in pptx_html
+            and "第一页正文" in pptx_html
+            and "第二页正文" in pptx_html
+            and "<strong>加粗斜体</strong>" in pptx_html
+            and "单元格" in pptx_html
+            and "<script" not in pptx_html.lower(),
+            pptx_html[:180],
+        )
+        status, preview = request(base, "GET", "/api/docs/%d/preview" % wps_docx_id)
+        wps_html = preview.get("html", "") if isinstance(preview, dict) else ""
+        check(
+            "OOXML 兼容的 wps 页面内预览",
+            status == 200 and preview.get("kind") == "docx" and "预览标题" in wps_html,
+            wps_html[:120],
+        )
+        status, preview = request(base, "GET", "/api/docs/%d/preview" % native_wps_id)
+        check(
+            "原生二进制 wps 返回友好提示",
+            status == 400 and "WPS" in str(preview.get("error", "")),
+            preview,
+        )
+        status, preview = request(base, "GET", "/api/docs/%d/preview" % et_id)
+        et_sheets = preview.get("sheets", []) if isinstance(preview, dict) else []
+        check(
+            "OOXML 兼容的 et 页面内预览",
+            status == 200 and preview.get("kind") == "xlsx"
+            and "张三" in "".join(sheet.get("html", "") for sheet in et_sheets),
+            preview,
+        )
+        status, preview = request(base, "GET", "/api/docs/%d/preview" % dps_id)
+        check(
+            "OOXML 兼容的 dps 页面内预览",
+            status == 200 and preview.get("kind") == "pptx"
+            and "PPTX 标题" in preview.get("html", ""),
+            preview,
         )
         status, preview = request(base, "GET", "/api/docs/%d/preview" % xlsx_id)
         sheets = preview.get("sheets", []) if isinstance(preview, dict) else []
@@ -459,6 +737,90 @@ def main():
         check(
             "解密内容与原文一致",
             opened_path.is_file() and "SECRET-FINANCE-CONTENT" in opened_path.read_text(encoding="utf-8"),
+        )
+        edited_text = "EDITED-BY-SYSTEM-APP\n"
+        opened_path.write_text(edited_text, encoding="utf-8")
+        writeback_ok, writeback_info = wait_active_edits(base, 0, timeout=15)
+        check(
+            "编辑关闭后自动加密回写并清理临时文件",
+            writeback_ok and not opened_path.exists() and not opened_path.parent.exists(),
+            writeback_info,
+        )
+        status, reopened = request(base, "POST", "/api/docs/%d/open" % doc1["doc"]["id"], {})
+        reopened_path = Path(reopened.get("temp", ""))
+        check(
+            "重新打开读取到加密回写后的内容",
+            status == 200 and reopened_path.is_file()
+            and reopened_path.read_text(encoding="utf-8") == edited_text,
+            reopened,
+        )
+        status, _ = request(base, "POST", "/api/lock", {})
+        check("有文档正在编辑时锁定被拒绝", status == 409)
+        status, finished = request(
+            base, "POST", "/api/edits/%s/finish" % reopened.get("edit_id"), {}
+        )
+        check("手动完成编辑并加密回写", status == 200, finished)
+        finished_ok, finished_info = wait_active_edits(base, 0, timeout=10)
+        check(
+            "完成编辑后临时文件已清理",
+            finished_ok and not reopened_path.exists() and not reopened_path.parent.exists(),
+            finished_info,
+        )
+
+        # 并发打开同一文档时应复用同一个编辑会话，避免两份明文互相覆盖。
+        doc2_id = doc2["doc"]["id"]
+        opened_list = []
+        lock = threading.Lock()
+        def open_once():
+            status, data = request(base, "POST", "/api/docs/%d/open" % doc2_id, {})
+            if status == 200:
+                with lock:
+                    opened_list.append(data)
+        threads = [threading.Thread(target=open_once) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        edit_ids = {item.get("edit_id") for item in opened_list if item.get("edit_id")}
+        check(
+            "同一文档并发打开复用一个编辑会话",
+            len(opened_list) == 4 and len(edit_ids) == 1,
+            opened_list,
+        )
+        if edit_ids:
+            request(base, "POST", "/api/edits/%s/finish" % next(iter(edit_ids)), {})
+        wait_active_edits(base, 0, timeout=10)
+
+        # “另存为”产生的额外文件不能被临时目录清理误删。
+        status, extra_opened = request(base, "POST", "/api/docs/%d/open" % doc2_id, {})
+        extra_temp = Path(extra_opened.get("temp", ""))
+        extra_file = extra_temp.parent / "另存为.txt"
+        extra_file.write_text("SAVED-AS-COPY\n", encoding="utf-8")
+        deadline = time.time() + 10
+        extra_session = None
+        while time.time() < deadline:
+            status, edits = request(base, "GET", "/api/edits")
+            extra_session = next(
+                (item for item in edits.get("sessions", []) if item.get("doc_id") == doc2_id),
+                None,
+            )
+            if extra_session and extra_session.get("status") == "error":
+                break
+            time.sleep(0.1)
+        check(
+            "另存为产生的额外文件被保留并报错",
+            extra_file.exists() and extra_session is not None
+            and extra_session.get("status") == "error",
+            extra_session,
+        )
+        extra_file.unlink()
+        if extra_session:
+            request(base, "POST", "/api/edits/%s/finish" % extra_session["id"], {})
+        extra_ok, extra_info = wait_active_edits(base, 0, timeout=10)
+        check(
+            "处理额外文件后可正常清理临时目录",
+            extra_ok and not extra_temp.parent.exists(),
+            extra_info,
         )
 
         # ---------------------------------------------------- 文档改/移/删
@@ -719,6 +1081,8 @@ def main():
             proc.kill()
         log.close()
         shutil.rmtree(work, ignore_errors=True)
+
+    run_fuzz_config_test(failures)
 
     print()
     if failures:

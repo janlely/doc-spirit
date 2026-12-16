@@ -96,6 +96,10 @@ TEMP_FILE_SUFFIXES = (
     ".partial",
     ".download",
 )
+class SourceChangedError(Exception):
+    """回写时源文件仍在变化，稍后重试。"""
+
+
 DEFAULT_DOCUMENT_EXTENSIONS = (
     ".doc", ".docx", ".docm", ".dot", ".dotx", ".dotm",
     ".xls", ".xlsx", ".xlsm", ".xlsb", ".xlt", ".xltx", ".xltm", ".csv",
@@ -198,6 +202,19 @@ class Store:
             os.chmod(path, mode)
         except OSError:
             pass
+
+    @staticmethod
+    def _fsync_dir(path):
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
     def close(self):
         with self.lock:
@@ -709,6 +726,47 @@ class Store:
             "size": info["size"],
         }
 
+    def write_back_doc(self, doc_id, source_path, provider, key):
+        """把系统程序编辑后的明文加密回写，供打开/编辑流程使用。"""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT id, vault_name FROM docs WHERE id=?", (doc_id,)
+            ).fetchone()
+            if not row:
+                raise ValueError("文档已被删除")
+            vault_name = row["vault_name"]
+        vault_path = os.path.join(self.vault, vault_name)
+        enc_path = os.path.join(self.vault, ".writeback-" + uuid.uuid4().hex + ".tmp")
+        try:
+            before = os.stat(source_path)
+            info = provider.encrypt_stream(source_path, enc_path, key)
+            if not provider.verify_matches_source(enc_path, source_path, key):
+                raise SourceChangedError("文件在回写过程中发生变化")
+            after = os.stat(source_path)
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise SourceChangedError("文件在回写过程中发生变化")
+            self._chmod(enc_path, 0o600)
+            with self.lock, self.conn:
+                row = self.conn.execute(
+                    "SELECT vault_name FROM docs WHERE id=?", (doc_id,)
+                ).fetchone()
+                if not row:
+                    raise ValueError("文档已被删除")
+                if row["vault_name"] != vault_name:
+                    raise ValueError("文档存储已变化，请重试")
+                os.replace(enc_path, vault_path)
+                self._fsync_dir(self.vault)
+                self.conn.execute(
+                    "UPDATE docs SET size=? WHERE id=?", (info["size"], doc_id)
+                )
+        except Exception:
+            try:
+                os.remove(enc_path)
+            except OSError:
+                pass
+            raise
+        return {"id": doc_id, "size": info["size"]}
+
     def import_move_file(self, source_path, node_id, provider, key, trash_destination=None, doc_name=None):
         """加密 -> 回读比对 -> 把源文件移入项目 trash 目录。用于监控目录任务导入。"""
         name = self._clean_doc_name(doc_name or os.path.basename(source_path))
@@ -825,6 +883,22 @@ class Store:
                 "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs LIMIT ?",
                 (limit + 1,),
             ).fetchall()
+
+    def iter_docs(self, batch_size=2000):
+        """按 id 分批遍历全部文档，供 FUZZ 全库子序列扫描使用。"""
+        last_id = 0
+        while True:
+            with self.lock:
+                rows = self.conn.execute(
+                    "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs "
+                    "WHERE id > ? ORDER BY id LIMIT ?",
+                    (last_id, batch_size),
+                ).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                yield row
+            last_id = rows[-1]["id"]
 
     # ------------------------------------------------------------ 监控目录
     def _is_inside_data(self, path):

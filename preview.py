@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""docx / xlsx 页面内预览：仅用标准库把 Office Open XML 转成安全 HTML。
+"""docx / xlsx / pptx 页面内预览：仅用标准库把 Office Open XML 转成安全 HTML。
 
 docx 提取正文段落、粗斜体、换行、简单表格和标题层级，图片标记为占位；
-xlsx 读取共享字符串、工作表、基础数字/日期格式并渲染为表格。
+xlsx 读取共享字符串、工作表、基础数字/日期格式并渲染为表格；
+pptx 读取幻灯片、文本、表格和常见位图，并按页渲染为 HTML 卡片。
 所有文本均经过 HTML 转义，不执行文档中的任何内容。
 """
 
+import base64
 import datetime
 import io
 import posixpath
@@ -18,12 +20,23 @@ W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 PKG_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+P = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 MAX_DOCUMENT_XML = 30 * 1024 * 1024
 MAX_PARAGRAPHS = 5000
 MAX_XLSX_SHEET_XML = 30 * 1024 * 1024
 MAX_XLSX_ROWS = 200
 MAX_XLSX_COLS = 50
 MAX_XLSX_SHEETS = 8
+MAX_PPTX_XML = 30 * 1024 * 1024
+MAX_PPTX_SLIDES = 60
+MAX_PPTX_SHAPES = 400
+MAX_PPTX_PARAGRAPHS = 600
+MAX_PPTX_TABLE_ROWS = 50
+MAX_PPTX_TABLE_COLS = 20
+MAX_PPTX_IMAGES = 24
+MAX_PPTX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_PPTX_IMAGE_TOTAL = 12 * 1024 * 1024
 HEADING_RE = re.compile(r"^[一二三四五六七八九十百]+、")
 SUBHEADING_RE = re.compile(r"^[（(][一二三四五六七八九十]+[）)]")
 BUILTIN_DATE_FORMATS = {
@@ -488,3 +501,365 @@ def _format_excel_date(value, kind):
     if kind == "date":
         return stamp.strftime("%Y-%m-%d")
     return stamp.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------------------------------------------------------- pptx 预览
+
+
+def render_pptx(data):
+    """把 pptx / pptm 字节流渲染为按幻灯片拆分的 HTML。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            presentation = _read_pptx_part(archive, "ppt/presentation.xml", required=True)
+            relationships = _pptx_relationships(
+                archive, "ppt/_rels/presentation.xml.rels", "ppt"
+            )
+            html = _pptx_slides_html(archive, presentation, relationships)
+    except PreviewError:
+        raise
+    except (zipfile.BadZipFile, KeyError, OSError):
+        raise PreviewError("不是有效的 pptx 文件")
+    except ET.ParseError:
+        raise PreviewError("pptx 内容解析失败")
+    return html
+
+
+def render_wps_document(data):
+    """兼容尝试：部分 .wps 实际是 OOXML 包；原生 WPS 二进制格式无法用标准库解析。"""
+    return _render_wps_best_effort(data, render_docx, "文档")
+
+
+def render_wps_spreadsheet(data):
+    return _render_wps_best_effort(data, render_xlsx, "表格")
+
+
+def render_wps_presentation(data):
+    return _render_wps_best_effort(data, render_pptx, "演示文稿")
+
+
+def _render_wps_best_effort(data, renderer, label):
+    if not data.startswith(b"PK\x03\x04"):
+        raise PreviewError(
+            "该 WPS %s为原生二进制格式，暂不支持页面内预览，请使用系统程序打开" % label
+        )
+    try:
+        return renderer(data)
+    except PreviewError:
+        raise PreviewError(
+            "该 WPS %s不是可解析的 OOXML 格式，暂不支持页面内预览，请使用系统程序打开" % label
+        )
+
+
+def _read_pptx_part(archive, name, required=False):
+    try:
+        info = archive.getinfo(name)
+    except KeyError:
+        if required:
+            raise
+        return None
+    if info.file_size > MAX_PPTX_XML:
+        raise PreviewError("文件体积过大，暂不支持页面内预览")
+    return archive.read(name)
+
+
+def _pptx_relationships(archive, path, base):
+    blob = _read_pptx_part(archive, path)
+    if blob is None:
+        return {}
+    root = ET.fromstring(blob)
+    result = {}
+    for rel in root.findall(PKG_REL + "Relationship"):
+        rel_id = rel.get("Id")
+        target = rel.get("Target") or ""
+        if not rel_id or not target:
+            continue
+        target = target.replace("\\", "/")
+        if target.startswith("/"):
+            target = target.lstrip("/")
+        else:
+            target = posixpath.normpath(posixpath.join(base, target))
+        result[rel_id] = target
+    return result
+
+
+def _pptx_rels_path(path):
+    head, tail = posixpath.split(path)
+    return posixpath.join(head, "_rels", tail + ".rels")
+
+
+def _pptx_slides_html(archive, presentation, relationships):
+    root = ET.fromstring(presentation)
+    sld_id_list = root.find(P + "sldIdLst")
+    slide_ids = sld_id_list.findall(P + "sldId") if sld_id_list is not None else []
+    if not slide_ids:
+        raise PreviewError("pptx 中没有可预览的幻灯片")
+    image_state = {"count": 0, "bytes": 0}
+    parts = []
+    for index, slide_id in enumerate(slide_ids[:MAX_PPTX_SLIDES]):
+        rel_id = slide_id.get(R + "id")
+        target = relationships.get(rel_id) if rel_id else None
+        if not target:
+            target = "ppt/slides/slide%d.xml" % (index + 1)
+        try:
+            slide_xml = _read_pptx_part(archive, target)
+        except PreviewError:
+            slide_xml = None
+        if slide_xml is None:
+            parts.append(_pptx_slide_shell(index + 1, '<div class="pptx-note">幻灯片内容缺失。</div>'))
+            continue
+        slide_root = ET.fromstring(slide_xml)
+        parts.append(_pptx_slide_html(archive, target, slide_root, index + 1, image_state))
+    if len(slide_ids) > MAX_PPTX_SLIDES:
+        parts.append(
+            '<div class="pptx-note">另有 %d 页未显示，预览最多显示 %d 页。</div>'
+            % (len(slide_ids) - MAX_PPTX_SLIDES, MAX_PPTX_SLIDES)
+        )
+    return "".join(parts)
+
+
+def _pptx_slide_shell(number, content):
+    return (
+        '<section class="pptx-slide">'
+        '<div class="pptx-slide-head"><span>第 %d 页</span></div>'
+        '<div class="pptx-canvas">%s</div></section>' % (number, content)
+    )
+
+
+def _pptx_slide_html(archive, slide_path, root, number, image_state):
+    c_sld = root.find(P + "cSld")
+    sp_tree = c_sld.find(P + "spTree") if c_sld is not None else None
+    if sp_tree is None:
+        return _pptx_slide_shell(number, '<div class="pptx-note">（空白幻灯片）</div>')
+    rels = _pptx_relationships(
+        archive, _pptx_rels_path(slide_path), posixpath.dirname(slide_path)
+    )
+    state = {"shapes": 0, "paragraphs": 0, "truncated": False}
+    title_parts = []
+    body_parts = []
+    _pptx_collect_shapes(sp_tree, archive, rels, image_state, state, title_parts, body_parts)
+    content = []
+    if title_parts:
+        content.append('<div class="pptx-title">%s</div>' % "".join(title_parts))
+    content.extend(body_parts)
+    if state["truncated"]:
+        content.append('<div class="pptx-note">内容过长，预览已截断。</div>')
+    if not content:
+        content.append('<div class="pptx-note">（空白幻灯片）</div>')
+    return _pptx_slide_shell(number, "".join(content))
+
+
+def _pptx_collect_shapes(parent, archive, rels, image_state, state, title_parts, body_parts):
+    for child in parent:
+        if state["shapes"] >= MAX_PPTX_SHAPES:
+            state["truncated"] = True
+            return
+        if child.tag == P + "grpSp":
+            _pptx_collect_shapes(
+                child, archive, rels, image_state, state, title_parts, body_parts
+            )
+        elif child.tag == P + "sp":
+            state["shapes"] += 1
+            html = _pptx_text_shape(child, image_state, state)
+            if html:
+                if _pptx_is_title_shape(child):
+                    title_parts.append(html)
+                else:
+                    body_parts.append(html)
+        elif child.tag == P + "pic":
+            state["shapes"] += 1
+            body_parts.append(_pptx_picture(child, archive, rels, image_state))
+        elif child.tag == P + "graphicFrame":
+            state["shapes"] += 1
+            html = _pptx_graphic_frame(child, image_state, state)
+            if html:
+                body_parts.append(html)
+
+
+def _pptx_is_title_shape(shape):
+    placeholder = shape.find(P + "nvSpPr/" + P + "nvPr/" + P + "ph")
+    if placeholder is None:
+        return False
+    return (placeholder.get("type") or "") in ("title", "ctrTitle")
+
+
+def _pptx_text_shape(shape, image_state, state):
+    text_body = shape.find(P + "txBody")
+    if text_body is None:
+        return ""
+    return _pptx_text_body(text_body, image_state, state, title=_pptx_is_title_shape(shape))
+
+
+def _pptx_text_body(text_body, image_state, state, title=False, compact=False):
+    paragraphs = text_body.findall(A + "p")
+    if not paragraphs:
+        return ""
+    html = []
+    for paragraph in paragraphs:
+        if state is not None:
+            if state["paragraphs"] >= MAX_PPTX_PARAGRAPHS:
+                state["truncated"] = True
+                break
+            state["paragraphs"] += 1
+        rendered = _pptx_paragraph(paragraph, title=title, compact=compact)
+        if rendered:
+            html.append(rendered)
+    if not html:
+        return ""
+    if title:
+        return "".join(html)
+    return '<div class="pptx-text">%s</div>' % "".join(html)
+
+
+def _pptx_paragraph(paragraph, title=False, compact=False):
+    props = paragraph.find(A + "pPr")
+    level = 0
+    align = ""
+    bullet = ""
+    if props is not None:
+        try:
+            level = int(props.get("lvl") or 0)
+        except ValueError:
+            level = 0
+        level = max(0, min(level, 8))
+        align = {"l": "left", "ctr": "center", "r": "right", "just": "justify"}.get(
+            props.get("algn") or "", ""
+        )
+        if props.find(A + "buNone") is None:
+            char = props.find(A + "buChar")
+            if char is not None:
+                bullet = char.get("char") or "•"
+            elif props.find(A + "buAutoNum") is not None:
+                bullet = "•"
+    runs = []
+    for node in paragraph:
+        if node.tag == A + "r":
+            runs.append(_pptx_run(node))
+        elif node.tag == A + "fld":
+            runs.append(_pptx_run(node, field=True))
+        elif node.tag == A + "br":
+            runs.append("<br>")
+    inner = "".join(runs)
+    if not inner:
+        return ""
+    styles = []
+    if align:
+        styles.append("text-align:" + align)
+    if level:
+        styles.append("padding-left:%dpx" % (level * 18))
+    if styles:
+        style_attr = ' style="%s"' % ";".join(styles)
+    else:
+        style_attr = ""
+    if bullet:
+        bullet_html = '<span class="pptx-bullet">%s</span>' % escape(bullet)
+    else:
+        bullet_html = ""
+    cls = "pptx-para" + (" pptx-title-line" if title else "")
+    if compact:
+        cls += " pptx-compact"
+    return '<p class="%s"%s>%s%s</p>' % (cls, style_attr, bullet_html, inner)
+
+
+def _pptx_run(node, field=False):
+    text = "".join(
+        child.text or "" for child in node.findall(A + "t")
+    )
+    if not text:
+        return ""
+    inner = escape(text)
+    props = node.find(A + "rPr")
+    if props is not None:
+        if _pptx_bool_attr(props, "b"):
+            inner = "<strong>%s</strong>" % inner
+        if _pptx_bool_attr(props, "i"):
+            inner = "<em>%s</em>" % inner
+        if props.get("u") and props.get("u") not in ("none", "0", "false"):
+            inner = "<u>%s</u>" % inner
+        if props.get("strike") and props.get("strike") not in ("noStrike", "0", "false"):
+            inner = "<s>%s</s>" % inner
+        baseline = props.get("baseline")
+        if baseline:
+            try:
+                offset = int(baseline)
+            except ValueError:
+                offset = 0
+            if offset > 0:
+                inner = "<sup>%s</sup>" % inner
+            elif offset < 0:
+                inner = "<sub>%s</sub>" % inner
+        size = props.get("sz")
+        if size:
+            try:
+                points = int(size) / 100.0
+                pixels = max(9, min(36, int(round(points * 1.25))))
+                inner = '<span style="font-size:%dpx">%s</span>' % (pixels, inner)
+            except (TypeError, ValueError):
+                pass
+    return inner
+
+
+def _pptx_bool_attr(parent, name):
+    value = parent.get(name)
+    return value not in (None, "", "0", "false", "off")
+
+
+def _pptx_picture(shape, archive, rels, image_state):
+    description = ""
+    props = shape.find(P + "nvPicPr/" + P + "cNvPr")
+    if props is not None:
+        description = props.get("descr") or props.get("name") or ""
+    blip = shape.find(".//" + A + "blip")
+    rel_id = blip.get(R + "embed") if blip is not None else None
+    target = rels.get(rel_id) if rel_id else None
+    if target and image_state["count"] < MAX_PPTX_IMAGES:
+        try:
+            info = archive.getinfo(target)
+            data = archive.read(target) if info.file_size <= MAX_PPTX_IMAGE_BYTES else None
+        except (KeyError, OSError):
+            data = None
+        if data is not None and image_state["bytes"] + len(data) <= MAX_PPTX_IMAGE_TOTAL:
+            mime = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".gif": "image/gif",
+                ".webp": "image/webp",
+            }.get(posixpath.splitext(target)[1].lower())
+            if mime:
+                image_state["count"] += 1
+                image_state["bytes"] += len(data)
+                alt = escape(description or "图片", quote=True)
+                return '<img class="pptx-image" alt="%s" src="data:%s;base64,%s">' % (
+                    alt, mime, base64.b64encode(data).decode("ascii")
+                )
+    label = "[图片]" if not description else "[图片：%s]" % description
+    return '<span class="pptx-object">%s</span>' % escape(label)
+
+
+def _pptx_graphic_frame(frame, image_state, state):
+    table = frame.find(".//" + A + "tbl")
+    if table is not None:
+        return _pptx_table(table, image_state, state)
+    chart = frame.find(".//" + "{http://schemas.openxmlformats.org/drawingml/2006/chart}chart")
+    if chart is not None:
+        return '<div class="pptx-object">[图表]</div>'
+    return '<div class="pptx-object">[对象]</div>'
+
+
+def _pptx_table(table, image_state, state):
+    rows = table.findall(A + "tr")
+    if not rows:
+        return ""
+    html = ['<div class="pptx-table-wrap"><table class="pptx-table"><tbody>']
+    for row_index, row in enumerate(rows[:MAX_PPTX_TABLE_ROWS]):
+        cells = row.findall(A + "tc")[:MAX_PPTX_TABLE_COLS]
+        html.append("<tr>")
+        for cell in cells:
+            text_body = cell.find(A + "txBody")
+            content = _pptx_text_body(text_body, image_state, state, compact=True) if text_body is not None else ""
+            html.append("<td>%s</td>" % (content or "&nbsp;"))
+        html.append("</tr>")
+    html.append("</tbody></table></div>")
+    if len(rows) > MAX_PPTX_TABLE_ROWS:
+        html.append('<div class="pptx-note">表格过长，仅显示前 %d 行。</div>' % MAX_PPTX_TABLE_ROWS)
+    return "".join(html)

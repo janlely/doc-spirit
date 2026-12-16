@@ -14,9 +14,11 @@ trap 'rm -rf "$STAGE"' EXIT
 DEST="$STAGE/$NAME"
 mkdir -p "$DEST"
 for item in cipher.py preview.py search.py store.py server.py dep_check.py config.py \
-    run.sh README.md tests web scripts/check_kylin.sh; do
+    run.sh README.md tests web; do
     cp -R "$ROOT/$item" "$DEST/"
 done
+mkdir -p "$DEST/scripts"
+cp "$ROOT/scripts/check_kylin.sh" "$ROOT/scripts/doc-spirit.service" "$DEST/scripts/"
 find "$DEST" -type d -name '__pycache__' -prune -exec rm -rf {} +
 find "$DEST" -type f \( -name '*.pyc' -o -name '.DS_Store' \) -delete
 tar -czf "$ARCHIVE" -C "$STAGE" "$NAME"

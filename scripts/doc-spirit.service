@@ -1,0 +1,29 @@
+[Unit]
+Description=Doc Spirit encrypted document search
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/doc-spirit
+ExecStart=/usr/bin/python3 %h/doc-spirit/server.py --host 127.0.0.1 --port 8765 --data-dir %h/doc-spirit/data --trash-dir %h/doc-spirit/trash --config %h/doc-spirit/config.py
+
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+# 如果打开文档时无法调起 WPS / LibreOffice，取消下面两行注释，
+# 并按实际桌面会话修改 DISPLAY / XAUTHORITY。
+# Environment=DISPLAY=:0
+# Environment=XAUTHORITY=%h/.Xauthority
+
+UMask=0077
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+# 只向 Python 主进程发信号，避免停止服务时连带杀掉已打开的编辑器。
+KillMode=process
+# 留出时间让编辑会话完成加密回写（大文件可适当调大）。
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

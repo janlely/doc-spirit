@@ -288,7 +288,7 @@ def check_cipher():
 
 
 def check_store_search():
-    section("[7] 数据层 / 搜索 / docx / xlsx 预览")
+    section("[7] 数据层 / 搜索 / docx / xlsx / pptx 预览")
     data_dir = tempfile.mkdtemp(prefix="dsp-dep-data-")
     src_dir = tempfile.mkdtemp(prefix="dsp-dep-sample-")
     store = None
@@ -321,6 +321,11 @@ def check_store_search():
             ok("difflib 错字容错正常")
         else:
             fail("difflib 错字容错未命中")
+        results = SearchEngine(store, method="FUZZ").search("财务报告")["results"]
+        if any("财务报告" in item["name"] for item in results):
+            ok("FUZZ 子序列搜索正常")
+        else:
+            fail("FUZZ 子序列搜索未命中")
 
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as archive:
@@ -370,6 +375,37 @@ def check_store_search():
             ok("xlsx 预览渲染正常")
         else:
             fail("xlsx 预览渲染结果异常")
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr(
+                "ppt/presentation.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>',
+            )
+            archive.writestr(
+                "ppt/_rels/presentation.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+                'Target="slides/slide1.xml"/></Relationships>',
+            )
+            archive.writestr(
+                "ppt/slides/slide1.xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"正文\"/>"
+                "<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>pptx预览自检</a:t>"
+                "</a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+            )
+        pptx_html = preview.render_pptx(buf.getvalue())
+        if "pptx预览自检" in pptx_html:
+            ok("pptx 预览渲染正常")
+        else:
+            fail("pptx 预览渲染结果异常")
     except Exception:
         fail("数据层/搜索/预览自检失败")
         traceback.print_exc(file=sys.stdout)

@@ -42,6 +42,7 @@ const state = {
   batchMode: false,
   batchSelection: new Map(),
   docExtensions: DEFAULT_DOC_EXTENSIONS.slice(),
+  showSearchScore: true,
   upload: { files: [], dest: null, skipped: 0, running: false, canceled: false, xhr: null },
   preview: null,
   pollTimer: null,
@@ -154,6 +155,7 @@ async function boot() {
     state.status = info;
     updateBuild(info);
     updateTaskBadge(info.pending_tasks || 0);
+    updateEditBadge(info);
     if (!info.initialized) return showGate('setup');
     if (info.locked) return showGate('unlock');
     showApp();
@@ -190,10 +192,23 @@ function updateBuild(info) {
   if (Array.isArray(info.doc_extensions) && info.doc_extensions.length) {
     state.docExtensions = info.doc_extensions.map((ext) => String(ext).toLowerCase());
   }
+  state.showSearchScore = info.show_search_score !== false;
   const indexMode = info.search === 'trigram' ? 'FTS5' : 'LIKE';
   $('#buildInfo').textContent = 'SQLite ' + info.sqlite + ' · ' + indexMode + ' · ' + info.docs + ' 文档';
   $('#buildInfo').title = 'Python ' + info.python + ' · SQLite ' + info.sqlite +
     ' · ' + info.docs + ' 文档 · 索引 ' + indexMode;
+}
+
+function updateEditBadge(info) {
+  const btn = $('#editBtn');
+  if (!btn) return;
+  const count = (info && info.active_edits) || 0;
+  const errors = (info && info.edit_errors) || 0;
+  btn.classList.toggle('hidden', count === 0);
+  btn.classList.toggle('warn', errors > 0);
+  const badge = $('#editBadge');
+  badge.textContent = count;
+  badge.classList.toggle('zero', count === 0);
 }
 
 function updateTaskBadge(count) {
@@ -208,6 +223,7 @@ async function refreshStatus() {
     state.status = info;
     updateBuild(info);
     updateTaskBadge(info.pending_tasks || 0);
+    updateEditBadge(info);
     state.lastPending = info.pending_tasks || 0;
     if (info.locked) showGate('unlock');
     return info;
@@ -637,16 +653,11 @@ function renderBrowseToolbar(data) {
   }
   tb.appendChild(toolbarButton('＋ 新建文件夹', 'ghost', () => createFolder(state.node)));
   tb.appendChild(toolbarButton('上传到此层级', 'ghost', () => openUploadDialog()));
-  tb.appendChild(toolbarButton('刷新', 'ghost', async () => {
-    invalidateTree();
-    await loadNode(state.node);
-  }));
   const hasItems = (data.nodes || []).length > 0 || (data.docs || []).length > 0;
   if (hasItems) {
     tb.appendChild(toolbarButton('批量操作', 'ghost', enterBatchMode));
   }
   if (state.node) {
-    tb.appendChild(toolbarButton('重命名', 'ghost', () => renameCurrentNode()));
     tb.appendChild(toolbarButton('删除', 'danger-ghost', () => deleteCurrentNode()));
   }
   const spacer = document.createElement('span');
@@ -1093,13 +1104,6 @@ async function createFolder(parentId) {
   }
 }
 
-async function renameCurrentNode() {
-  if (!state.node) return;
-  const info = state.path.length ? state.path[state.path.length - 1] : null;
-  if (!info) return;
-  await renameNode(info.id, info.name);
-}
-
 async function renameNode(nodeId, currentName) {
   const name = await promptText('重命名文件夹', '新名称', currentName, '保存');
   if (!name || name === currentName) return;
@@ -1291,14 +1295,53 @@ function renderSearch(query, results) {
       await selectNode(result.node_id || 0);
     });
     path.appendChild(pathBtn);
-    const score = document.createElement('div');
-    score.className = 'score';
-    score.textContent = result.score + ' 分';
     const resultActions = docActionButtons(result);
     resultActions.classList.add('result-actions');
-    row.append(name, path, score, resultActions);
+    if (state.showSearchScore) {
+      const score = document.createElement('div');
+      score.className = 'score';
+      score.textContent = result.score + ' 分';
+      row.append(name, path, score, resultActions);
+    } else {
+      row.classList.add('no-score');
+      row.append(name, path, resultActions);
+    }
     list.appendChild(row);
   }
+}
+
+function matchRanges(lower, needle) {
+  const exact = [];
+  let from = 0;
+  while (from <= lower.length) {
+    const index = lower.indexOf(needle, from);
+    if (index < 0) break;
+    exact.push([index, index + needle.length]);
+    from = index + needle.length;
+  }
+  if (exact.length) return exact;
+
+  // 关键词不是连续子串时，按搜索时使用的“按序子序列”规则高亮。
+  // 连续命中会合并成一个 <mark>，例如“建设方案”会在
+  // “建设实施方案”中高亮“建设”和“方案”两段。
+  const ranges = [];
+  let position = 0;
+  let start = -1;
+  let end = -1;
+  for (const char of Array.from(needle)) {
+    const index = lower.indexOf(char, position);
+    if (index < 0) return [];
+    if (start >= 0 && index === end) {
+      end = index + char.length;
+    } else {
+      if (start >= 0) ranges.push([start, end]);
+      start = index;
+      end = index + char.length;
+    }
+    position = index + char.length;
+  }
+  if (start >= 0) ranges.push([start, end]);
+  return ranges;
 }
 
 function highlight(name, terms) {
@@ -1307,13 +1350,7 @@ function highlight(name, terms) {
   for (const term of terms) {
     const needle = term.toLowerCase();
     if (!needle) continue;
-    let from = 0;
-    while (from <= lower.length) {
-      const index = lower.indexOf(needle, from);
-      if (index < 0) break;
-      ranges.push([index, index + needle.length]);
-      from = index + needle.length;
-    }
+    ranges.push(...matchRanges(lower, needle));
   }
   if (!ranges.length) return esc(name);
   ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
@@ -1334,8 +1371,9 @@ function highlight(name, terms) {
 
 /* ---------------------------------------------------------------- 打开 / 预览 */
 function previewType(name) {
-  if (/\.docx$/i.test(name)) return 'docx';
-  if (/\.(xlsx|xlsm)$/i.test(name)) return 'xlsx';
+  if (/\.(docx|wps|wpt)$/i.test(name)) return 'docx';
+  if (/\.(xlsx|xlsm|et|ett)$/i.test(name)) return 'xlsx';
+  if (/\.(pptx|pptm|ppsx|ppsm|potx|potm|dps|dpt)$/i.test(name)) return 'pptx';
   if (/\.pdf$/i.test(name)) return 'pdf';
   return null;
 }
@@ -1343,8 +1381,13 @@ function previewType(name) {
 async function openWithSystem(docId, name) {
   try {
     const result = await api('/api/docs/' + docId + '/open', { method: 'POST', body: {} });
-    if (result.launched) toast('已用系统默认程序打开：' + name);
-    else if (result.temp) toast('已解密到临时目录：' + result.temp);
+    if (result.launched) {
+      toast(
+        '已打开：' + name + '，关闭后自动加密回写' +
+          (result.edit_error ? '（上次回写失败：' + result.edit_error + '）' : ''),
+        !!result.edit_error
+      );
+    } else if (result.temp) toast('已解密到临时目录：' + result.temp);
     else toast('已解密，但未能调起系统默认程序：' + name, true);
   } catch (err) {
     toast(err.message, true);
@@ -1449,6 +1492,9 @@ async function previewDoc(docId, name) {
     if (!state.preview || state.preview.id !== docId) return;
     if (data.kind === 'xlsx') {
       renderXlsxPreview(body, data);
+    } else if (data.kind === 'pptx') {
+      body.classList.add('pptx');
+      body.innerHTML = data.html;
     } else {
       body.innerHTML = data.html;
     }
@@ -2007,6 +2053,73 @@ async function scanAllWatches() {
   await loadTaskView(state.watchFilter);
 }
 
+/* ---------------------------------------------------------------- 编辑中 */
+async function openEditSessionsDialog() {
+  let data;
+  try {
+    data = await api('/api/edits');
+  } catch (err) {
+    toast(err.message, true);
+    return;
+  }
+  const sessions = data.sessions || [];
+  const body = document.createElement('div');
+  body.className = 'edit-list';
+  if (!sessions.length) {
+    body.innerHTML = '<div class="empty">当前没有正在编辑的文档。</div>';
+  } else {
+    for (const session of sessions) {
+      const row = document.createElement('div');
+      row.className = 'edit-item';
+      const main = document.createElement('div');
+      main.className = 'edit-main';
+      const name = document.createElement('div');
+      name.className = 'edit-name';
+      name.textContent = session.name;
+      const meta = document.createElement('div');
+      meta.className = 'edit-meta';
+      meta.textContent = (session.status_label || session.status) + ' · 打开于 ' + fmtTime(session.started_at);
+      main.append(name, meta);
+      if (session.error) {
+        const error = document.createElement('div');
+        error.className = 'edit-error';
+        error.textContent = session.error;
+        main.appendChild(error);
+      }
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ghost';
+      button.textContent = session.status === 'error' ? '重试加密回写' : '完成并加密';
+      button.addEventListener('click', async () => {
+        const ok = await confirmDialog(
+          '完成编辑并加密回写',
+          '将立即把当前内容加密写回文档库，并删除明文临时文件。<br>请确认系统程序已经关闭；如果仍在编辑，之后保存的修改会丢失。',
+          '完成并加密',
+          true
+        );
+        if (!ok) return;
+        try {
+          await api('/api/edits/' + session.id + '/finish', { method: 'POST', body: {} });
+          toast('已加密回写并清理临时文件');
+          closeModal();
+          await refreshStatus();
+          if (state.mode === 'search' && state.query) await doSearch(state.query);
+          else if (state.mode !== 'tasks') await loadNode(state.node);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+      row.append(main, button);
+      body.appendChild(row);
+    }
+  }
+  openModal({
+    title: '正在编辑的文档',
+    body,
+    footer: [{ label: '关闭', kind: 'ghost', onClick: () => true }],
+  });
+}
+
 /* ---------------------------------------------------------------- 待导入任务 */
 async function openTaskView(watchId) {
   state.batchMode = false;
@@ -2043,6 +2156,13 @@ async function loadTaskView(watchFilter) {
 function renderTaskView() {
   const wrap = $('#breadcrumb');
   wrap.innerHTML = '';
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'crumb back-crumb';
+  back.textContent = '← 返回文档库';
+  back.title = '回到文档列表';
+  back.addEventListener('click', () => selectNode(state.node || 0));
+  wrap.appendChild(back);
   const title = document.createElement('span');
   title.className = 'search-title';
   const watch = state.watchFilter ? state.watches.find((item) => item.id === state.watchFilter) : null;
@@ -2332,6 +2452,7 @@ function startPolling() {
       state.status = info;
       updateBuild(info);
       updateTaskBadge(info.pending_tasks || 0);
+      updateEditBadge(info);
       if (info.locked) { showGate('unlock'); return; }
       state.pollCount += 1;
       const pendingChanged = info.pending_tasks !== state.lastPending;
@@ -2399,5 +2520,6 @@ document.addEventListener('click', (event) => {
   if (!event.target.closest('.watch-wrap')) setWatchMenu(false);
 });
 $('#tasksBtn').addEventListener('click', () => { setWatchMenu(false); openTaskView(null); });
+$('#editBtn').addEventListener('click', () => { setWatchMenu(false); openEditSessionsDialog(); });
 
 boot();

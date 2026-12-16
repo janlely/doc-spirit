@@ -8,6 +8,15 @@ SUPPORTED_EXTENSIONS 控制系统接收的文件类型：所有上传、目录�
 和监控扫描都会按这个列表过滤，没有扩展名的文件一律忽略。
 隐藏文件/目录、WPS/Office 临时文件始终会被跳过。
 
+SHOW_SEARCH_SCORE 控制搜索结果中是否显示相关度分数，默认 True。
+
+SERACH_METHOD 控制搜索方法（变量名沿用 SERACH_METHOD）：
+  "RECALL_SORT"  FTS/LIKE 召回后用 difflib 等规则重排，支持错字容错，默认
+  "FUZZ"         fzf 式子序列匹配，查询字符必须按顺序出现，不做错字替换
+
+EDIT_CLOSE_GRACE_SECONDS 和 EDIT_MIN_SESSION_SECONDS 控制系统程序打开文档后
+多久判定为“已关闭”并自动加密回写、删除明文临时文件。
+
 旧配置名 DOCUMENT_EXTENSIONS 仍可作为后备读取，新配置请使用
 SUPPORTED_EXTENSIONS。
 
@@ -36,6 +45,23 @@ WATCH_DIRS = [
 # 所有上传、目录上传和监控扫描都只接收这些扩展名；没有扩展名的文件会被忽略。
 # 如果需要接收图片、压缩包等，把扩展名加到这里即可。
 # 隐藏文件/目录、WPS/Office 临时文件（~$、.tmp、.bak 等）始终会被跳过。
+# 搜索结果中是否显示相关度分数。设为 False 后只显示文件名、路径和操作按钮。
+SHOW_SEARCH_SCORE = True
+
+# 搜索方法：
+#   RECALL_SORT - 当前方法，FTS/LIKE 召回 + difflib 模糊重排，支持错字容错
+#   FUZZ        - fzf 式子序列匹配，字符必须按顺序出现，连续命中得分更高
+SERACH_METHOD = "FUZZ"
+
+# 系统程序打开文档后，检测到编辑器已释放文件并保持静默多少秒，
+# 才自动把最新内容加密回写并删除明文临时文件。
+EDIT_CLOSE_GRACE_SECONDS = 4
+# 打开后的最短保护时间，避免编辑器启动较慢时被误判为已关闭。
+EDIT_MIN_SESSION_SECONDS = 15
+# 如果编辑器既不持有文件句柄、也不创建锁文件，至少等待多少秒才按静默回写。
+# 设为 0 表示这类“无法观测”的编辑只能手动完成或等服务退出时处理。
+EDIT_UNOBSERVED_TIMEOUT_SECONDS = 600
+
 SUPPORTED_EXTENSIONS = [
     ".doc", ".docx", ".docm", ".dot", ".dotx", ".dotm",
     ".xls", ".xlsx", ".xlsm", ".xlsb", ".xlt", ".xltx", ".xltm", ".csv",

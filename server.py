@@ -7,12 +7,14 @@
 """
 
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
 import re
 import runpy
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -33,12 +35,15 @@ except ImportError:  # Python 3.6
         allow_reuse_address = True
 
 from cipher import CipherError, VERIFY_TOKEN, default_provider, get_provider
-from preview import PreviewError, render_docx, render_xlsx
-from search import SearchEngine
-from store import Store
+from preview import (
+    PreviewError, render_docx, render_pptx, render_wps_document,
+    render_wps_presentation, render_wps_spreadsheet, render_xlsx,
+)
+from search import SearchEngine, normalize_search_method
+from store import SourceChangedError, Store
 
 APP_NAME = "Doc Spirit"
-APP_VERSION = "0.7.3"
+APP_VERSION = "0.9.6"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
 
@@ -49,6 +54,7 @@ API_DOC_PREVIEW = re.compile(r"^/api/docs/(\d+)/preview$")
 API_DOC_PDF = re.compile(r"^/api/docs/(\d+)/pdf$")
 API_WATCH_SCAN = re.compile(r"^/api/watch/(\d+)/scan$")
 API_TASK = re.compile(r"^/api/tasks/(\d+)$")
+API_EDIT_FINISH = re.compile(r"^/api/edits/([0-9a-f]+)/finish$")
 
 
 class ApiError(Exception):
@@ -113,7 +119,10 @@ class Job:
 class App:
     def __init__(self, data_dir, timeout=600, no_open=False, search_mode="auto",
                  scan_interval=30, max_upload_mb=2048, watch_dirs=None,
-                 document_extensions=None, trash_dir=None):
+                 document_extensions=None, trash_dir=None, show_search_score=True,
+                 search_method="RECALL_SORT",
+                 edit_close_grace=4.0, edit_min_session=15.0,
+                 edit_unobserved_timeout=600.0):
         self.store = Store(
             data_dir,
             search_mode=search_mode,
@@ -121,7 +130,9 @@ class App:
             trash_dir=trash_dir,
         )
         self.watch_dirs = watch_dirs or []
-        self.search = SearchEngine(self.store)
+        self.show_search_score = bool(show_search_score)
+        self.search_method = normalize_search_method(search_method)
+        self.search = SearchEngine(self.store, method=self.search_method)
         self.timeout = max(30, int(timeout))
         self.no_open = no_open
         self.scan_interval = max(5, int(scan_interval))
@@ -131,7 +142,13 @@ class App:
         self.key = None
         self.last_active = 0.0
         self.state_lock = threading.Lock()
-        self.tempdirs = []
+        self.edit_lock = threading.Lock()
+        self.edit_sessions = {}
+        self.edit_doc_locks = {}
+        self.active_edits = 0
+        self.edit_close_grace = max(0.5, float(edit_close_grace))
+        self.edit_min_session = max(0.0, float(edit_min_session))
+        self.edit_unobserved_timeout = max(0.0, float(edit_unobserved_timeout))
         self.jobs = {}
         self.jobs_lock = threading.Lock()
         self.active_jobs = 0
@@ -149,12 +166,12 @@ class App:
     # ------------------------------------------------------------ 状态
     def is_busy(self):
         with self.state_lock:
-            return self.active_jobs > 0 or self.active_uploads > 0
+            return self.active_jobs > 0 or self.active_uploads > 0 or self.active_edits > 0
 
     def _maybe_lock(self):
         expired = False
         with self.state_lock:
-            busy = self.active_jobs > 0 or self.active_uploads > 0
+            busy = self.active_jobs > 0 or self.active_uploads > 0 or self.active_edits > 0
             if not busy and self.key is not None and (time.time() - self.last_active) > self.timeout:
                 self.key = None
                 expired = True
@@ -177,6 +194,11 @@ class App:
             unlocked = self.key is not None
             active_jobs = self.active_jobs
             active_uploads = self.active_uploads
+            active_edits = self.active_edits
+        with self.edit_lock:
+            edit_errors = sum(
+                1 for session in self.edit_sessions.values() if session.get("status") == "error"
+            )
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
@@ -187,12 +209,16 @@ class App:
             "cipher": self.provider.name,
             "search": self.store.fts_mode,
             "doc_extensions": list(self.store.document_extensions),
+            "show_search_score": self.show_search_score,
+            "search_method": self.search_method,
             "python": sys.version.split()[0],
             "sqlite": sqlite3.sqlite_version,
             "timeout": self.timeout,
             "scan_interval": self.scan_interval,
             "active_jobs": active_jobs,
             "active_uploads": active_uploads,
+            "active_edits": active_edits,
+            "edit_errors": edit_errors,
         }
 
     # ------------------------------------------------------------ 密码
@@ -231,18 +257,18 @@ class App:
 
     def lock(self):
         if self.is_busy():
-            raise ApiError("有上传或导入任务进行中，请完成后再锁定", 409)
+            raise ApiError("有文档正在编辑或有上传/导入任务进行中，请完成后再锁定", 409)
         with self.state_lock:
             self.key = None
         self.cleanup_temp()
         return {"ok": True, "locked": True}
 
     def cleanup_temp(self):
-        with self.state_lock:
-            dirs = self.tempdirs
-            self.tempdirs = []
-        for path in dirs:
-            shutil.rmtree(path, ignore_errors=True)
+        """结束所有编辑会话；正常流程应在编辑器关闭后自动完成。"""
+        with self.edit_lock:
+            sessions = list(self.edit_sessions.values())
+        for session in sessions:
+            self._finalize_edit_session(session, manual=True)
 
     def _current_key(self):
         with self.state_lock:
@@ -308,33 +334,102 @@ class App:
         self.touch()
         return doc
 
+    def _edit_doc_lock(self, doc_id):
+        with self.edit_lock:
+            lock = self.edit_doc_locks.get(doc_id)
+            if lock is None:
+                lock = threading.Lock()
+                self.edit_doc_locks[doc_id] = lock
+            return lock
+
     def open_doc(self, doc_id):
-        key = self._current_key()
+        # 同一文档的打开/创建编辑会话串行化，避免并发请求产生两份明文副本。
+        with self._edit_doc_lock(doc_id):
+            return self._open_doc_locked(doc_id)
+
+    def _open_doc_locked(self, doc_id):
+        self._current_key()
         row = self.store.get_doc(doc_id)
         if not row:
             raise ApiError("文档不存在", 404)
-
-        self.cleanup_temp()
-        temp_dir = tempfile.mkdtemp(prefix="docspirit-")
-        try:
-            os.chmod(temp_dir, 0o700)
-        except OSError:
-            pass
         safe_name = os.path.basename(row["name"]) or "document"
-        temp_path = os.path.join(temp_dir, safe_name)
-        try:
-            self.provider.decrypt_stream(
-                os.path.join(self.store.vault, row["vault_name"]), temp_path, key
-            )
-        except CipherError:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            raise ApiError("解密失败：密码错误或文件已损坏")
-        except Exception:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            raise
+
+        existing = self._active_edit_for_doc(doc_id)
+        if existing and not os.path.isfile(existing["temp_path"]):
+            if not self._close_edit_session(existing, "missing"):
+                raise ApiError("该文档存在未处理的编辑临时文件，请先在“编辑中”面板处理", 409)
+            existing = None
+        if existing:
+            if existing["status"] == "saving":
+                raise ApiError("文档正在加密回写，请稍后重试", 409)
+            launched = False
+            if not self.no_open:
+                try:
+                    self._launch(existing["temp_path"])
+                    launched = True
+                except Exception:
+                    launched = False
+            self.touch()
+            return {
+                "ok": True,
+                "name": existing["name"],
+                "launched": launched,
+                "temp": existing["temp_path"] if self.no_open else None,
+                "edit_id": existing["id"],
+                "edit_status": existing["status"],
+                "edit_error": existing.get("error"),
+            }
 
         with self.state_lock:
-            self.tempdirs.append(temp_dir)
+            if self.key is None:
+                raise ApiError("未解锁", 401)
+            key = self.key
+            self.active_edits += 1
+
+        temp_dir = None
+        try:
+            temp_dir = tempfile.mkdtemp(prefix="docspirit-")
+            try:
+                os.chmod(temp_dir, 0o700)
+            except OSError:
+                pass
+            temp_path = os.path.join(temp_dir, safe_name)
+            try:
+                self.provider.decrypt_stream(
+                    os.path.join(self.store.vault, row["vault_name"]), temp_path, key
+                )
+            except CipherError:
+                raise ApiError("解密失败：密码错误或文件已损坏")
+            try:
+                os.chmod(temp_path, 0o600)
+            except OSError:
+                pass
+            baseline_hash = self._stable_file_hash(temp_path) or self._file_hash(temp_path)
+            stat = os.stat(temp_path)
+            session = {
+                "id": uuid.uuid4().hex,
+                "doc_id": doc_id,
+                "name": safe_name,
+                "temp_dir": temp_dir,
+                "temp_path": temp_path,
+                "baseline_hash": baseline_hash,
+                "baseline_size": stat.st_size,
+                "started_at": time.time(),
+                "last_activity": time.time(),
+                "last_sig": (stat.st_size, stat.st_mtime_ns),
+                "status": "editing",
+                "seen_active": False,
+                "error": None,
+                "lock": threading.RLock(),
+            }
+            with self.edit_lock:
+                self.edit_sessions[session["id"]] = session
+        except Exception:
+            if temp_dir:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            with self.state_lock:
+                self.active_edits = max(0, self.active_edits - 1)
+            raise
 
         launched = False
         if not self.no_open:
@@ -343,13 +438,344 @@ class App:
                 launched = True
             except Exception:
                 launched = False
+        if not self.no_open and not launched:
+            self._close_edit_session(session, "canceled")
+            self.touch()
+            return {
+                "ok": True,
+                "name": safe_name,
+                "launched": False,
+                "temp": None,
+            }
+
+        thread = threading.Thread(
+            target=self._monitor_edit_session,
+            args=(session,),
+            name="edit-watch-%s" % session["id"],
+            daemon=True,
+        )
+        session["thread"] = thread
+        thread.start()
         self.touch()
         return {
             "ok": True,
             "name": safe_name,
             "launched": launched,
             "temp": temp_path if self.no_open else None,
+            "edit_id": session["id"],
+            "edit_status": "editing",
         }
+
+    # ------------------------------------------------------------ 编辑回写
+    @staticmethod
+    def _file_hash(path):
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _stable_file_hash(self, path):
+        """文件在读取期间未变化时返回哈希，否则返回 None。"""
+        for _ in range(3):
+            before = os.stat(path)
+            digest = self._file_hash(path)
+            after = os.stat(path)
+            if (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
+                return digest
+            time.sleep(0.1)
+        return None
+
+    @staticmethod
+    def _linux_path_in_use(path):
+        proc = "/proc"
+        if not os.path.isdir(proc):
+            return False
+        target = os.path.realpath(path)
+        needle = os.fsencode(path)
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        try:
+            pids = os.listdir(proc)
+        except OSError:
+            return False
+        for pid in pids:
+            if not pid.isdigit():
+                continue
+            base = os.path.join(proc, pid)
+            if uid is not None:
+                try:
+                    if os.stat(base).st_uid != uid:
+                        continue
+                except OSError:
+                    continue
+            fd_dir = os.path.join(base, "fd")
+            try:
+                for fd in os.listdir(fd_dir):
+                    try:
+                        link = os.readlink(os.path.join(fd_dir, fd))
+                    except OSError:
+                        continue
+                    if link.endswith(" (deleted)"):
+                        link = link[:-10]
+                    if os.path.realpath(link) == target:
+                        return True
+            except OSError:
+                pass
+            try:
+                with open(os.path.join(base, "cmdline"), "rb") as handle:
+                    if needle in handle.read():
+                        return True
+            except OSError:
+                pass
+        return False
+
+    @staticmethod
+    def _edit_lock_present(session):
+        try:
+            entries = os.listdir(session["temp_dir"])
+        except OSError:
+            return False
+        name = session["name"].lower()
+        known = {
+            ".~lock." + name + "#",
+            "~$" + name,
+            "." + name + ".swp",
+            "." + name + ".swo",
+            "." + name + ".swx",
+            "." + name + ".lock",
+        }
+        for entry in entries:
+            lower = entry.lower()
+            if lower == name:
+                continue
+            if lower in known or lower.startswith(".~lock.") or lower.startswith("~$"):
+                return True
+        return False
+
+    def _edit_path_in_use(self, session):
+        path = session["temp_path"]
+        if os.path.isdir("/proc") and self._linux_path_in_use(path):
+            return True
+        if self._edit_lock_present(session):
+            return True
+        if sys.platform == "darwin":
+            lsof = shutil.which("lsof")
+            if lsof:
+                try:
+                    result = subprocess.run(
+                        [lsof, "-n", "-F", "n", "--", path],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                        check=False,
+                    )
+                    target = os.path.realpath(path)
+                    for line in result.stdout.decode("utf-8", "replace").splitlines():
+                        if line.startswith("n") and os.path.realpath(line[1:]) == target:
+                            return True
+                except Exception:
+                    pass
+        return False
+
+    def _active_edit_for_doc(self, doc_id):
+        with self.edit_lock:
+            for session in self.edit_sessions.values():
+                if session["doc_id"] == doc_id:
+                    return session
+        return None
+
+    def _mark_edit_error(self, session, message):
+        session["status"] = "error"
+        session["error"] = message
+        session["last_activity"] = time.time()
+
+    def _unexpected_temp_files(self, session):
+        """找出编辑器“另存为”等操作产生的额外文件，避免直接删除。"""
+        try:
+            entries = os.listdir(session["temp_dir"])
+        except OSError:
+            return []
+        name = session["name"].lower()
+        transient_suffixes = (".swp", ".swo", ".swx", ".lock", ".tmp", ".temp")
+        unexpected = []
+        for entry in entries:
+            lower = entry.lower()
+            if lower == name:
+                continue
+            if lower in (".ds_store", "thumbs.db"):
+                continue
+            if lower.startswith(".~lock.") or lower.startswith("~$"):
+                continue
+            # vim/Office 临时文件通常以原文件名开头，例如 .report.docx.swp、
+            # report.docx.tmp；只放过这类文件，避免误删用户“另存为”的文件。
+            if lower == name + "~":
+                continue
+            if lower.endswith(transient_suffixes) and (
+                lower.startswith(name + ".") or lower.startswith("." + name + ".")
+            ):
+                continue
+            unexpected.append(entry)
+        return sorted(unexpected)
+
+    def _close_edit_session(self, session, status="saved"):
+        with session["lock"]:
+            if session.get("closed"):
+                return True
+            extra = self._unexpected_temp_files(session)
+            if extra:
+                self._mark_edit_error(
+                    session,
+                    "临时目录中发现额外文件（可能来自“另存为”），已保留未清理：%s；目录：%s。"
+                    "请先处理这些文件，再点击“重试加密回写”。" % ("、".join(extra), session["temp_dir"]),
+                )
+                return False
+            try:
+                shutil.rmtree(session["temp_dir"])
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                self._mark_edit_error(session, "明文临时目录清理失败：%s" % exc)
+                return False
+            if os.path.exists(session["temp_dir"]):
+                self._mark_edit_error(session, "明文临时目录清理失败：%s" % session["temp_dir"])
+                return False
+            session["closed"] = True
+            session["status"] = status
+            session["error"] = None
+            session["finished_at"] = time.time()
+            with self.edit_lock:
+                self.edit_sessions.pop(session["id"], None)
+            with self.state_lock:
+                self.active_edits = max(0, self.active_edits - 1)
+            self.touch()
+            return True
+
+    def _finalize_edit_session(self, session, manual=False):
+        if session.get("closed"):
+            return True
+        if session["status"] in ("saved", "canceled", "missing"):
+            return True
+        if session["status"] == "saving":
+            return False
+        if not session["lock"].acquire(False):
+            return False
+        try:
+            if session.get("closed"):
+                return True
+            if session["status"] == "saving":
+                return False
+            session["status"] = "saving"
+            path = session["temp_path"]
+            if not os.path.isfile(path):
+                if manual:
+                    return self._close_edit_session(session, "missing")
+                self._mark_edit_error(session, "明文临时文件已被移除，无法确认修改")
+                return False
+            try:
+                current_hash = self._stable_file_hash(path)
+            except OSError as exc:
+                self._mark_edit_error(session, "读取临时文件失败：%s" % exc)
+                return False
+            if current_hash is None:
+                session["status"] = "editing"
+                session["last_activity"] = time.time()
+                return False
+            if current_hash == session["baseline_hash"]:
+                return self._close_edit_session(session, "saved")
+            try:
+                key = self._current_key()
+            except ApiError as exc:
+                self._mark_edit_error(session, "文档库已锁定，无法加密回写：%s" % exc)
+                return False
+            try:
+                self.store.write_back_doc(session["doc_id"], path, self.provider, key)
+            except SourceChangedError:
+                session["status"] = "editing"
+                session["last_activity"] = time.time()
+                return False
+            except ValueError as exc:
+                if "文档已被删除" in str(exc):
+                    return self._close_edit_session(session, "canceled")
+                self._mark_edit_error(session, "加密回写失败：%s" % exc)
+                return False
+            except Exception as exc:
+                self._mark_edit_error(session, "加密回写失败：%s" % exc)
+                return False
+            return self._close_edit_session(session, "saved")
+        finally:
+            session["lock"].release()
+
+    def _monitor_edit_session(self, session):
+        interval = min(1.0, max(0.05, self.edit_close_grace / 2.0))
+        while True:
+            time.sleep(interval)
+            if session.get("closed") or session["status"] != "editing":
+                return
+            path = session["temp_path"]
+            try:
+                stat = os.stat(path)
+            except OSError:
+                self._mark_edit_error(session, "明文临时文件已被移除，无法写回")
+                return
+            signature = (stat.st_size, stat.st_mtime_ns)
+            now = time.time()
+            if signature != session["last_sig"]:
+                session["last_sig"] = signature
+                session["last_activity"] = now
+                session["seen_active"] = True
+            if self._edit_path_in_use(session):
+                session["seen_active"] = True
+                session["last_activity"] = now
+                continue
+            if now - session["started_at"] < self.edit_min_session:
+                continue
+            if now - session["last_activity"] < self.edit_close_grace:
+                continue
+            if not self.no_open and not session["seen_active"]:
+                if self.edit_unobserved_timeout <= 0:
+                    continue
+                if now - session["started_at"] < self.edit_unobserved_timeout:
+                    continue
+            self._finalize_edit_session(session)
+            if session["status"] != "editing":
+                return
+
+    def list_edit_sessions(self):
+        with self.edit_lock:
+            sessions = list(self.edit_sessions.values())
+        labels = {"editing": "编辑中", "saving": "加密回写中", "error": "回写失败"}
+        result = []
+        for session in sessions:
+            result.append({
+                "id": session["id"],
+                "doc_id": session["doc_id"],
+                "name": session["name"],
+                "status": session["status"],
+                "status_label": labels.get(session["status"], session["status"]),
+                "error": session.get("error"),
+                "started_at": session["started_at"],
+                "last_activity": session["last_activity"],
+            })
+        result.sort(key=lambda item: item["started_at"])
+        return {"sessions": result}
+
+    def finish_edit_session(self, session_id):
+        with self.edit_lock:
+            session = self.edit_sessions.get(session_id)
+        if not session:
+            raise ApiError("编辑会话不存在", 404)
+        if session["status"] == "saving":
+            raise ApiError("正在加密回写，请稍后重试", 409)
+        self._finalize_edit_session(session, manual=True)
+        if session["status"] == "error":
+            raise ApiError(session.get("error") or "加密回写失败")
+        if session["status"] == "editing":
+            raise ApiError("文件仍在变化，请关闭编辑器后再试", 409)
+        self.touch()
+        return {"ok": True, "status": session["status"]}
 
     def _decrypted_document(self, doc_id, max_bytes):
         key = self._current_key()
@@ -373,9 +799,15 @@ class App:
     def preview_doc(self, doc_id):
         row, data = self._decrypted_document(doc_id, 50 * 1024 * 1024)
         ext = (row["ext"] or "").lower()
-        if ext == ".docx":
+        docx_exts = (".docx", ".wps", ".wpt")
+        xlsx_exts = (".xlsx", ".xlsm", ".et", ".ett")
+        pptx_exts = (".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".dps", ".dpt")
+        if ext in docx_exts:
             try:
-                html = render_docx(data)
+                if ext == ".docx":
+                    html = render_docx(data)
+                else:
+                    html = render_wps_document(data)
             except PreviewError as exc:
                 raise ApiError(str(exc))
             self.touch()
@@ -385,10 +817,14 @@ class App:
                 "name": row["name"],
                 "html": html,
                 "size": row["size"],
+                "wps_fallback": ext in (".wps", ".wpt"),
             }
-        if ext in (".xlsx", ".xlsm"):
+        if ext in xlsx_exts:
             try:
-                workbook = render_xlsx(data)
+                if ext in (".xlsx", ".xlsm"):
+                    workbook = render_xlsx(data)
+                else:
+                    workbook = render_wps_spreadsheet(data)
             except PreviewError as exc:
                 raise ApiError(str(exc))
             self.touch()
@@ -399,6 +835,24 @@ class App:
                 "sheets": workbook["sheets"],
                 "truncated_sheets": workbook.get("truncated_sheets", 0),
                 "size": row["size"],
+                "wps_fallback": ext in (".et", ".ett"),
+            }
+        if ext in pptx_exts:
+            try:
+                if ext in (".dps", ".dpt"):
+                    html = render_wps_presentation(data)
+                else:
+                    html = render_pptx(data)
+            except PreviewError as exc:
+                raise ApiError(str(exc))
+            self.touch()
+            return {
+                "ok": True,
+                "kind": "pptx",
+                "name": row["name"],
+                "html": html,
+                "size": row["size"],
+                "wps_fallback": ext in (".dps", ".dpt"),
             }
         raise ApiError("该格式暂不支持页面内预览")
 
@@ -558,7 +1012,7 @@ def _static_path(url_path):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DocSpirit/0.7.3"
+    server_version = "DocSpirit/0.9.6"
 
     def log_message(self, fmt, *args):
         if args and str(args[0]).startswith(("4", "5")):
@@ -788,6 +1242,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, data, "application/pdf", {"Content-Disposition": disposition})
             return
 
+        if method == "GET" and path == "/api/edits":
+            self._json(200, app.list_edit_sessions())
+            return
+
+        match = API_EDIT_FINISH.match(path)
+        if method == "POST" and match:
+            self._read_json()
+            self._json(200, app.finish_edit_session(match.group(1)))
+            return
+
         if method == "GET" and path == "/api/watch":
             self._json(200, app.list_watches())
             return
@@ -917,6 +1381,11 @@ def main(argv=None):
     config_loaded = os.path.isfile(config_path)
     watch_dirs = []
     document_extensions = None
+    show_search_score = True
+    search_method = "RECALL_SORT"
+    edit_close_grace = 4.0
+    edit_min_session = 15.0
+    edit_unobserved_timeout = 600.0
     if config_loaded:
         try:
             config_namespace = runpy.run_path(config_path)
@@ -925,6 +1394,27 @@ def main(argv=None):
             if document_extensions is None:
                 # 兼容旧配置名。
                 document_extensions = config_namespace.get("DOCUMENT_EXTENSIONS")
+            show_search_score = bool(config_namespace.get("SHOW_SEARCH_SCORE", True))
+            search_method = normalize_search_method(
+                config_namespace.get(
+                    "SERACH_METHOD",
+                    config_namespace.get("SEARCH_METHOD", "RECALL_SORT"),
+                )
+            )
+            try:
+                edit_close_grace = max(0.5, float(config_namespace.get("EDIT_CLOSE_GRACE_SECONDS", 4)))
+            except (TypeError, ValueError):
+                edit_close_grace = 4.0
+            try:
+                edit_min_session = max(0.0, float(config_namespace.get("EDIT_MIN_SESSION_SECONDS", 15)))
+            except (TypeError, ValueError):
+                edit_min_session = 15.0
+            try:
+                edit_unobserved_timeout = max(
+                    0.0, float(config_namespace.get("EDIT_UNOBSERVED_TIMEOUT_SECONDS", 600))
+                )
+            except (TypeError, ValueError):
+                edit_unobserved_timeout = 600.0
         except Exception as exc:
             sys.stderr.write("配置文件加载失败：%s\n%s\n" % (config_path, exc))
             return 2
@@ -941,6 +1431,11 @@ def main(argv=None):
         watch_dirs=watch_dirs,
         document_extensions=document_extensions,
         trash_dir=args.trash_dir,
+        show_search_score=show_search_score,
+        search_method=search_method,
+        edit_close_grace=edit_close_grace,
+        edit_min_session=edit_min_session,
+        edit_unobserved_timeout=edit_unobserved_timeout,
     )
     if config_loaded:
         sync_summary = app.sync_watch_dirs()
@@ -958,6 +1453,7 @@ def main(argv=None):
     print(" 访问地址: http://%s:%d" % (display_host, args.port))
     print(" 数据目录: %s" % app.store.data_dir)
     print(" 导入回收: %s" % app.store.trash_dir)
+    print(" 搜索方法: %s" % app.search_method)
     print(
         " 搜索索引: %s"
         % (
@@ -976,6 +1472,13 @@ def main(argv=None):
     ))
     print(" 首次打开页面请设置主密码；Ctrl+C 退出。")
     print("=" * 62)
+    def on_sigterm(signum, frame):
+        raise KeyboardInterrupt()
+
+    try:
+        signal.signal(signal.SIGTERM, on_sigterm)
+    except (AttributeError, ValueError):
+        pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:

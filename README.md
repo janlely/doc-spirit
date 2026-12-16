@@ -2,7 +2,7 @@
 
 内网文档加密 + 分级管理 + 文件名模糊搜索工具。仅使用 Python 3 标准库，后端基于 `http.server`，前端为原生 HTML/CSS/JS，无任何第三方依赖。
 
-当前版本 **0.7.3**，已经包含完整的 V1 交互：层级管理、浏览器上传、批量选择 / 移动 / 删除、监控目录增量扫描、待导入任务、后台移动导入、加密打开与 docx / PDF / XLSX 页面内预览。
+当前版本 **0.9.6**，已经包含完整的 V1 交互：层级管理、浏览器上传、批量选择 / 移动 / 删除、监控目录增量扫描、待导入任务、后台移动导入、加密打开、编辑关闭后自动加密回写与 docx / xlsx / pptx / PDF 页面内预览。
 
 ## 目录结构
 
@@ -11,10 +11,10 @@ doc-spirit/
 ├── server.py             # 入口：HTTP 路由、静态文件、解锁状态、任务编排
 ├── cipher.py             # 加密模块：Provider 接口 + SimpleCipher（可替换）
 ├── store.py              # 数据层：SQLite、层级树、文档记录、保险库、监控任务
-├── search.py             # 搜索：FTS5 trigram / LIKE 召回 + difflib 重排
-├── preview.py            # docx / xlsx -> HTML 页面内预览
+├── search.py             # 搜索：RECALL_SORT（FTS/LIKE + difflib）/ FUZZ（fzf 式子序列）
+├── preview.py            # docx / xlsx / pptx -> HTML 页面内预览
 ├── dep_check.py          # 目标机环境 / 依赖 / 功能自检
-├── config.py             # 后台配置：监控目录 WATCH_DIRS
+├── config.py             # 后台配置：监控目录、搜索方法、扩展名等
 ├── run.sh                # 启动脚本
 ├── web/
 │   ├── index.html        # 页面结构
@@ -24,7 +24,8 @@ doc-spirit/
 │   └── smoke_test.py     # 端到端冒烟测试
 ├── scripts/
 │   ├── package.sh        # 生成可拷贝到目标机的源码包
-│   └── check_kylin.sh    # 在麒麟 arm64 容器中跑自检 + 冒烟测试
+│   ├── check_kylin.sh    # 在麒麟 arm64 容器中跑自检 + 冒烟测试
+│   └── doc-spirit.service # Kylin systemd 用户服务
 ├── data/                 # 运行时生成：doc_spirit.db + vault/
 └── README.md
 ```
@@ -71,6 +72,9 @@ python3 server.py --host 0.0.0.0 --port 8765
 - 内容区只显示当前层级的子目录和文档；点击子目录进入下一层，面包屑会自动累积路径。例如当前目录是「2026 汇报」时，面包屑为 `全部文档 / 项目资料 / 2026 汇报`。
 - 层级不限深度；导航、新建文件夹、上传文件和目录都在中间内容区完成，页面不再设置左侧目录树。
 - 文件夹行悬停的 `⋯` 菜单提供新建子文件夹、上传到此层级、移动、重命名、删除等操作。
+- 顶部工具栏不放置 `刷新` 和 `重命名`；重命名统一在文件夹 / 文档行的 `⋯` 菜单中完成，刷新可通过重新进入目录或浏览器刷新完成。
+- 内容列表页隐藏滚动条，鼠标滚轮、触控板和键盘滚动仍然可用。
+- 进入 `待导入任务` 后，面包屑左侧提供 `← 返回文档库`，可回到之前的文档目录。
 - 新建、重命名、移动、删除文件夹；同级文件夹名不区分大小写且唯一。
 - 删除文件夹会级联删除所有子文件夹、文档记录和保险库密文，不可恢复。
 - 文件夹行可以接收拖放的文档。
@@ -144,21 +148,36 @@ WATCH_DIRS = [
 
 - 只搜索文件名（不搜索文件夹名和正文）。
 - 结果展示高亮后的完整文件名、完整层级路径（可点击跳转）、大小和相关度分数。
+- 关键词不是连续子串时按“按序子序列”高亮；例如搜索“建设方案”会在“建设实施方案”中高亮“建设”和“方案”，并使用独立的高对比色。
+- 相关度分数默认显示，可在 `config.py` 中设置 `SHOW_SEARCH_SCORE = False` 隐藏；排序和召回逻辑不受影响。
 - SQLite 支持 trigram 时走 FTS5 子串召回；较旧 SQLite 自动退化为 `LIKE` 召回。
 - 两种模式都会用 `difflib` 做错字 / 近似匹配重排。
+- 默认 `RECALL_SORT` 方法支持非连续关键词匹配：例如文件名包含“建设实施方案”时，搜索“建设方案”也能命中；打分优先看完整字符覆盖率、双字覆盖率和字符顺序，滑动相似度只用于容忍错字，因此“建设实施方案”会排在缺字的“设计方案”之前。
+- 可在 `config.py` 中设置 `SERACH_METHOD = "FUZZ"` 切换到 fzf 式子序列搜索：查询字符必须按顺序出现，连续命中和文件名开头命中得分更高；不做错字替换，因此不会命中缺少查询字符的文件名。
 
 ### 打开与预览
 
 - 文档行右侧固定显示「预览」「打开」按钮；支持页面内预览的格式才显示「预览」，不支持的格式只显示「打开」。
 - 点击文档行本身不再预览或打开；搜索结果里的文档行也使用同样的两个按钮。
-- 「打开」会把文件解密到权限 `0700` 的私有临时目录，并调用系统默认程序；进程退出时清理。
-- 页面内预览支持 `.docx`、`.xlsx`、`.xlsm`、`.pdf`。
+- 「打开」会把文件解密到权限 `0700` 的私有目录，明文文件权限为 `0600`，然后调用系统默认程序。
+- 系统程序关闭后自动加密回写：服务端通过进程文件句柄、命令行参数以及 Office/WPS 锁文件判断文件是否仍在使用；确认关闭并静默一段时间后，把最新内容流式加密到新的保险库文件，校验通过后原子替换旧密文，再删除明文临时目录。
+- 如果文件没有实际修改，只删除明文临时文件，不做无意义的重新加密。
+- 同一文档的并发打开会复用同一个编辑会话，不会生成多份明文副本互相覆盖。
+- 编辑期间页面顶部出现 `编辑中` 徽标，可以查看正在编辑的文档，并手动执行 `完成并加密`；手动完成会立即回写并清理，请确认系统程序已经关闭。
+- 临时目录中出现编辑器“另存为”产生的额外文件时，不会直接删除；会话会保留文件并报错，处理后再重试清理。
+- 有文档正在编辑时禁止锁定，避免在明文仍存在时清除内存密钥。
+- 回写失败（磁盘满、校验失败等）时不会删除明文临时文件，而是保留内容并在 `编辑中` 面板显示错误，用户可以重试，避免修改丢失。
+- 服务正常退出（Ctrl+C / SIGTERM）时会先尝试回写所有编辑会话，再清理临时目录。
+- 页面内预览支持 `.docx`、`.xlsx` / `.xlsm`、`.pptx` / `.pptm` / `.ppsx` / `.ppsm` / `.potx` / `.potm`、`.pdf`。
 - `.docx`：服务端在内存中解密，用 `zipfile + ElementTree` 解析 WordprocessingML 并转成经过转义的 HTML；图片显示为占位符。
 - `.xlsx` / `.xlsm`：服务端在内存中解密，用 `zipfile + ElementTree` 读取 workbook、sharedStrings、styles 和 worksheet，渲染成 HTML 表格；支持多工作表页签、共享字符串、数字、日期和公式缓存值。
 - XLSX 预览限制为最多 8 个工作表、每个工作表 200 行 × 50 列；不完整还原合并单元格、图表、条件格式和复杂样式。
+- `.pptx` / `.pptm` / `.ppsx` / `.ppsm` / `.potx` / `.potm`：服务端用 `zipfile + ElementTree` 读取 presentation、slide、文本、表格、图片关系和形状；按幻灯片拆成 HTML 卡片，支持粗体、斜体、下划线、字号、项目符号、表格和常见位图。不还原母版、主题、动画、SmartArt、图表和精确坐标。
+- PPTX 预览限制为最多 60 页、每页 400 个形状 / 600 个段落、每张表 50 行 × 20 列；图片最多 24 张、单张 2 MB、合计 12 MB，超出部分显示占位符。
+- `.wps` / `.wpt`、`.et` / `.ett`、`.dps` / `.dpt`：**仅对实际为 OOXML 包的兼容文件做 best-effort 预览**，分别尝试按 docx / xlsx / pptx 解析。WPS 原生二进制格式（OLE 等）无法用 Python 标准库可靠解析，会提示使用系统程序打开。
 - `.pdf`：服务端解密后通过 `/api/docs/{id}/pdf` 返回 `application/pdf`，前端用 Blob URL 和浏览器内置 PDF 阅读器显示；不产生明文临时文件，关闭预览时释放 Blob URL。
 - PDF 预览依赖浏览器内置 PDF 阅读器；如果目标浏览器不支持，仍可从预览弹层或右键菜单选择“用系统程序打开”。
-- 支持页面内预览的格式会显示右键菜单“页面内预览”入口。
+- 支持页面内预览的格式会显示右键菜单“页面内预览”入口；WPS 原生格式可能提示“暂不支持页面内预览”。
 
 ### 锁定
 
@@ -202,6 +221,38 @@ SUPPORTED_EXTENSIONS = [
 - 旧配置名 `DOCUMENT_EXTENSIONS` 仍可作为后备读取，但新配置请使用 `SUPPORTED_EXTENSIONS`。
 - 隐藏文件/目录、`~$` 开头的 Office/WPS 临时文件、`.tmp/.bak/.swp/.lock` 等临时后缀始终跳过，不受扩展名列表影响。
 
+搜索结果是否显示相关度分数也在 `config.py` 中配置：
+
+```python
+SHOW_SEARCH_SCORE = True
+```
+
+- 设为 `False` 时，结果行只显示文件名、层级路径和预览 / 打开按钮。
+- 该开关只影响页面展示，搜索召回和排序仍然使用相同的相关度计算。
+
+搜索方法在 `config.py` 中配置，修改后重启服务：
+
+```python
+# RECALL_SORT：FTS/LIKE 召回 + difflib 模糊重排，支持错字容错（默认）
+# FUZZ：fzf 式子序列匹配，查询字符必须按顺序出现
+SERACH_METHOD = "RECALL_SORT"
+```
+
+- `FUZZ` 会全库扫描文件名，文档量特别大时比 FTS 召回慢；它只接受按序子序列，不做错字替换。
+
+系统程序编辑文档后的自动回写节奏也在 `config.py` 中配置：
+
+```python
+EDIT_CLOSE_GRACE_SECONDS = 4
+EDIT_MIN_SESSION_SECONDS = 15
+EDIT_UNOBSERVED_TIMEOUT_SECONDS = 600
+```
+
+- `EDIT_MIN_SESSION_SECONDS`：打开后的最短保护时间，避免桌面程序启动较慢时被误判为已关闭。
+- `EDIT_CLOSE_GRACE_SECONDS`：检测到文件不再被占用后，继续保持静默多少秒才回写；文件仍在变化时会重新计时。
+- `EDIT_UNOBSERVED_TIMEOUT_SECONDS`：如果编辑器既不持有文件句柄、也不创建锁文件，服务端无法确认它何时关闭；至少等待这么久才按静默回写。设为 `0` 表示只通过 `编辑中` 面板手动完成或等服务退出时处理。
+- 正常关闭后，明文临时目录会自动删除；回写失败是唯一会保留明文的情况，同时会在页面上显示错误。
+
 ## 打包到目标机（推荐）
 
 `preview.py`、`cipher.py` 等是项目源码，不是 pip 依赖；发布包必须包含全部 `.py` 和 `web/`。
@@ -220,7 +271,43 @@ python3 dep_check.py          # 必须全部通过
 ./run.sh --host 0.0.0.0 --port 8765
 ```
 
-发布包包含 `config.py`，但不包含 `data/`、`encrypted_test/`、`dist/`、`venv/` 和缓存文件。
+发布包包含 `config.py` 和 `scripts/doc-spirit.service`，但不包含 `data/`、`encrypted_test/`、`dist/`、`venv/` 和缓存文件。
+
+### Kylin systemd 用户服务（登录后自动启动）
+
+`scripts/doc-spirit.service` 是 **systemd 用户服务**，在用户登录、systemd 用户实例启动后自动运行；服务异常退出会按 `Restart=on-failure` 自动重启。
+
+下面按项目放在 `~/doc-spirit`、服务监听本机 `127.0.0.1:8765` 编写：
+
+```bash
+# 1. 确认项目目录（服务文件默认使用 ~/doc-spirit）
+cd ~/doc-spirit
+
+# 2. 安装为用户服务
+mkdir -p ~/.config/systemd/user
+cp scripts/doc-spirit.service ~/.config/systemd/user/
+
+# 3. 启用并立即启动（以后每次登录会自动启动）
+systemctl --user daemon-reload
+systemctl --user enable --now doc-spirit.service
+
+# 4. 查看状态和日志
+systemctl --user status doc-spirit.service
+journalctl --user -u doc-spirit.service -f
+```
+
+- 如果项目不在 `~/doc-spirit`，修改 `WorkingDirectory`、`ExecStart` 中的路径，或安装后编辑 `~/.config/systemd/user/doc-spirit.service`。
+- 如果要从内网其他机器访问，把 `ExecStart` 中的 `--host 127.0.0.1` 改成 `--host 0.0.0.0`，并按需配置防火墙。
+- 不要同时手动运行 `python3 server.py` 和 systemd 服务，否则 8765 端口会冲突；可先用 `ss -ltnp | grep 8765` 检查。
+- 服务使用用户自己的图形会话打开 WPS/Office。如果页面中“打开”无法调起桌面程序，取消服务文件中 `DISPLAY` / `XAUTHORITY` 两行的注释，并按实际会话修改，然后执行：
+  ```bash
+  systemctl --user daemon-reload
+  systemctl --user restart doc-spirit.service
+  ```
+- 如果希望**不登录也启动**，可执行 `loginctl enable-linger $USER`；但桌面程序打开仍需要图形登录会话。
+- `Restart=on-failure` 连续失败超过 5 次/60 秒会进入 failed 状态，修复配置或端口后执行 `systemctl --user reset-failed doc-spirit.service && systemctl --user restart doc-spirit.service`。
+- 停止服务前应先关闭所有正在编辑的文档。服务停止时会尝试完成加密回写；`TimeoutStopSec=120` 为回写预留时间，大文件可适当调大。
+- `KillMode=process` 只向 Python 主进程发送停止信号，避免 systemd 连带杀掉已由 Doc Spirit 调起的编辑器；但停止服务期间仍不建议继续编辑。
 
 ### 关于 uv / 虚拟环境
 
@@ -237,9 +324,9 @@ python3 tests/smoke_test.py   # 端到端冒烟测试（临时目录，独立实
 python3 dep_check.py          # 目标机器依赖 / 环境 / 功能自检
 ```
 
-`tests/smoke_test.py` 当前覆盖 83 项检查：静态前端、初始化、后台支持扩展名、层级与文档增删改移、上传单文件 / 同名文件 / 目录结构、上传扩展名过滤（无扩展名/不支持类型）与目录上传过滤（隐藏/临时/非文档）、加密落盘无明文、FTS / 短词 / 错字搜索、完整层级路径、docx / xlsx 页面内预览、PDF 预览接口、解密打开、后台 `config.py` 监控目录同步 / 基线 / include_existing / 新文件 / 扫描过滤、任务层级 / 任务重命名 / 后台导入使用重命名 / trash 唯一批次 / 重复导入同名文件 / 忽略、级联删除、锁定 / 错误密码 / keep-alive 解锁。
+`tests/smoke_test.py` 当前覆盖 115 项检查：静态前端、初始化、后台支持扩展名、搜索打分显示配置、搜索高亮、层级与文档增删改移、上传单文件 / 同名文件 / 目录结构、上传扩展名过滤（无扩展名/不支持类型）与目录上传过滤（隐藏/临时/非文档）、加密落盘无明文、FTS / 短词 / 错字 / 非连续关键词搜索、FUZZ 子序列排序 / 非法方法回退 / SERACH_METHOD=FUZZ 配置、完整层级路径、docx / xlsx / pptx 页面内预览、WPS OOXML 兼容预览与原生格式提示、PDF 预览接口、解密打开 / 编辑关闭后自动加密回写 / 编辑期间禁止锁定 / 手动完成编辑 / 并发打开复用会话 / 另存为文件保护、后台 `config.py` 监控目录同步 / 基线 / include_existing / 新文件 / 扫描过滤、任务层级 / 任务重命名 / 后台导入使用重命名 / trash 唯一批次 / 重复导入同名文件 / 忽略、级联删除、锁定 / 错误密码 / keep-alive 解锁。
 
-`dep_check.py` 用于在目标机器上逐项检查 Python 版本、标准库、项目文件、模块 import、SQLite/FTS5/trigram、加解密、数据层、搜索、docx / xlsx 预览和端口；失败会打印完整 Traceback。脚本自动把所在目录加入 `sys.path`，因此请在项目根目录运行，或用 `--root` 指定。
+`dep_check.py` 用于在目标机器上逐项检查 Python 版本、标准库、项目文件、模块 import、SQLite/FTS5/trigram、加解密、数据层、搜索、docx / xlsx / pptx 预览和端口；失败会打印完整 Traceback。脚本自动把所在目录加入 `sys.path`，因此请在项目根目录运行，或用 `--root` 指定。
 
 > 在 Python 交互环境里直接 `import cipher` 只有在项目根目录（或已设置 `PYTHONPATH`）时才有效，从其他目录运行报 `ModuleNotFoundError` 属于正常现象，不是代码问题。
 
@@ -286,10 +373,12 @@ docs_fts USING fts5(name, doc_id UNINDEXED, tokenize='trigram')  -- 可用时创
 | PATCH / DELETE | `/api/nodes/{id}` | 重命名 / 移动 / 删除（级联） |
 | PATCH / DELETE | `/api/docs/{id}` | 重命名 / 移动 / 删除文档 |
 | POST | `/api/docs/{id}/open` | 解密并交给系统程序 |
-| GET | `/api/docs/{id}/preview` | docx / xlsx 页面内预览，返回 HTML 或工作表数据 |
+| GET | `/api/docs/{id}/preview` | docx / xlsx / pptx 页面内预览，返回 HTML、工作表数据或 WPS 不支持提示 |
 | GET | `/api/docs/{id}/pdf` | PDF 页面内预览，返回 `application/pdf` |
 | GET | `/api/watch` | 列出配置中的监控目录及待处理数 |
 | POST | `/api/watch/{id}/scan` | 立即扫描某个监控目录 |
+| GET | `/api/edits` | 正在编辑的文档会话 |
+| POST | `/api/edits/{id}/finish` | 立即加密回写并清理指定编辑会话 |
 | GET | `/api/tasks?watch_id=&state=` | 待导入任务列表 |
 | PATCH | `/api/tasks/{id}` | `{node_id}` 设置目标层级，`{name}` 重命名导入后的文档 |
 | POST | `/api/tasks/ignore` | `{task_ids}` 忽略任务 |
@@ -305,7 +394,7 @@ docs_fts USING fts5(name, doc_id UNINDEXED, tokenize='trigram')  -- 可用时创
   - SQLite 3.34+：启用 FTS5 `trigram`，中文子串检索最快；
   - SQLite 较旧或未编译 FTS5：自动退化为 `LIKE + difflib`，服务照常启动和搜索，只是大库检索变慢；
   - 启动时会打印当前索引模式，也可用 `--search-mode like` 强制兜底。
-- 系统打开文件：Linux 依次尝试 `xdg-open`、`gio open`；都不可用时 docx 仍可在页面内预览。
+- 系统打开文件：Linux 依次尝试 `xdg-open`、`gio open`；都不可用时 docx / xlsx / pptx 仍可在页面内预览。
 - 浏览器：较新的 Firefox / Chromium / Safari 均可；文件夹上传依赖 `webkitdirectory`，不支持时只显示“选择文件”。
 
 在目标机器（例如麒麟 V10 SP1 / aarch64）上先运行：
@@ -328,7 +417,7 @@ python3 dep_check.py --root /path/to/doc-spirit
 | SQLite | 3.32.3，FTS5 可用，无 trigram |
 | 搜索引擎 | 自动退化为 LIKE + difflib（`search: none`） |
 | `dep_check.py` | 全部通过 |
-| `tests/smoke_test.py` | 83 项全部通过 |
+| `tests/smoke_test.py` | 115 项全部通过 |
 | 真实 docx / xlsx / PDF | 导入、解密、docx / xlsx 页面内预览、PDF 接口通过 |
 
 复现：
@@ -346,8 +435,16 @@ IMAGE=macrosan/kylin:v10-sp1 ./scripts/check_kylin.sh
 - 加密算法是混淆级，不抵抗密码分析；后续增加 AES Provider + 批量重加密迁移。
 - 暂不支持修改主密码、按会话隔离解锁、trash 恢复界面、导入去重。
 - 搜索只覆盖文件名；正文 / PDF / Office 文本索引后续再做。
-- 页面内预览覆盖 docx、xlsx / xlsm、PDF；xlsx 不完整还原合并单元格、图表、条件格式和复杂样式，公式显示缓存值。
+- 页面内预览覆盖 docx、xlsx / xlsm、pptx / pptm / ppsx / ppsm、PDF；xlsx / pptx 不完整还原合并单元格、图表、条件格式、母版、动画和精确坐标，公式显示缓存值。
+- `.wps` / `.et` / `.dps` 原生二进制格式没有公开的稳定标准库解析方案；只有实际为 OOXML 包的文件可以 best-effort 预览，其余请使用系统程序打开。
 - 老式 `.doc` / `.xls` / `.ppt` 及 WPS 私有格式仍使用系统程序打开；PDF 预览依赖浏览器内置阅读器。
+- 用系统程序编辑期间，明文临时文件是桌面程序工作的必要条件；服务端用 `0700` 目录和 `0600` 文件权限限制访问，并在关闭后自动回写清理。
+- “文件已关闭”依赖文件句柄、命令行和常见 Office/WPS 锁文件判断；无法识别的编辑器可能需要使用 `编辑中` 面板手动完成。
+- “另存为”到一个新的目录时，新文件不受 Doc Spirit 管理，也不会被自动加密；保存到原临时目录时会触发额外文件保护。
+- 多个服务进程不要共享同一个 `--data-dir`；编辑回写按进程内会话协调，多实例同时编辑同一文档仍可能互相覆盖。
+- 停止服务前应关闭所有系统编辑程序；服务退出时会保存当时的快照，但退出之后编辑器再保存的修改无法再被捕获。
+- 进程被强制杀死或机器断电时，`/tmp/docspirit-*` 可能残留明文临时目录，且未回写的修改无法自动恢复；这是异常终止下的已知风险，正常退出会自动处理。
+- 删除临时文件是普通文件系统 unlink，不保证在 SSD、日志文件系统或备份中做物理擦除。
 - Markdown / 纯文本等轻量格式的页面内预览尚未加入。
 - 上传是复制语义；只有监控目录导入是移动 + 校验 + 把源文件移入 `trash/`。
 - 所有上传、目录上传和监控扫描都按 `SUPPORTED_EXTENSIONS` 过滤；无扩展名的文件一律忽略。

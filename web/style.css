@@ -1,6 +1,7 @@
 :root{
   --bg:#f5f6f8; --panel:#ffffff; --text:#1b1f26; --muted:#6b7280; --line:#e4e7ec;
   --accent:#2563eb; --accent-soft:#e8efff; --danger:#b42318; --danger-soft:#fee4e2;
+  --mark-bg:#ffdf5d; --mark-text:#3d2b00;
   --warn:#b54708; --warn-soft:#fef0c7; --ok:#067647; --ok-soft:#dcfae6;
   --shadow:0 1px 2px rgba(16,24,40,.06); --radius:10px;
 }
@@ -8,6 +9,7 @@
   :root{
     --bg:#0f1115; --panel:#171a21; --text:#e6e8eb; --muted:#98a2b3; --line:#252a34;
     --accent:#6b93ff; --accent-soft:#1b2740; --danger:#ff8a80; --danger-soft:#3a1d1b;
+    --mark-bg:#f6c945; --mark-text:#221a00;
     --warn:#fdb022; --warn-soft:#3a2a10; --ok:#75e0a7; --ok-soft:#112f21;
   }
 }
@@ -48,6 +50,8 @@ button{cursor:pointer}
 .monitor-dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft);flex:0 0 auto}
 .watch-btn.warn .monitor-dot{background:var(--muted);box-shadow:0 0 0 3px var(--line)}
 .task-hint.active{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+#editBtn.warn{border-color:var(--danger);color:var(--danger);background:var(--danger-soft)}
+#editBtn.warn .badge{background:var(--danger);color:#fff}
 .watch-menu{position:absolute;top:calc(100% + 8px);right:0;width:330px;max-width:calc(100vw - 28px);background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 16px 40px rgba(16,24,40,.18);z-index:40;overflow:hidden}
 .watch-menu-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:11px 12px 7px;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em}
 .watch-menu-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-top:1px solid var(--line)}
@@ -80,11 +84,14 @@ button{cursor:pointer}
 .badge.zero{background:var(--line);color:var(--muted)}
 
 /* ---------- 内容 ---------- */
-.content{flex:1;min-width:0;width:100%;max-width:1280px;margin:0 auto;overflow:auto;padding:16px 24px 40px}
+.content{flex:1;min-width:0;width:100%;max-width:1280px;margin:0 auto;overflow:auto;padding:16px 24px 40px;scrollbar-width:none;-ms-overflow-style:none}
+.content::-webkit-scrollbar{display:none}
 .breadcrumb{display:flex;align-items:center;flex-wrap:wrap;gap:2px;margin-bottom:10px;min-height:28px}
 .crumb{border:0;background:transparent;padding:4px 6px;border-radius:6px;color:var(--muted)}
 .crumb:hover{background:var(--accent-soft);color:var(--accent)}
 .crumb.last{color:var(--text);font-weight:600}
+.crumb.back-crumb{color:var(--accent);font-weight:600;margin-right:6px}
+.crumb.back-crumb:hover{background:var(--accent-soft)}
 .sep{color:var(--muted);opacity:.6}
 .search-title{font-weight:600}
 .toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px;min-height:32px}
@@ -120,7 +127,9 @@ button{cursor:pointer}
 .result-path .path-btn:hover{color:var(--accent);text-decoration:underline}
 .score{grid-column:2;grid-row:1 / span 2;color:var(--accent);font-weight:700;font-size:12px;background:var(--accent-soft);border-radius:999px;padding:3px 10px;white-space:nowrap}
 .result-actions{grid-column:3;grid-row:1 / span 2;align-self:center}
-mark{background:var(--accent-soft);color:inherit;border-radius:3px;padding:0 2px}
+.result-row.no-score{grid-template-columns:minmax(0,1fr) auto}
+.result-row.no-score .result-actions{grid-column:2}
+mark{background:var(--mark-bg);color:var(--mark-text);border-radius:3px;padding:0 2px;font-weight:700;box-shadow:0 0 0 1px rgba(120,80,0,.14)}
 
 /* ---------- 任务 ---------- */
 .task-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:3px 10px;align-items:center}
@@ -141,6 +150,14 @@ mark{background:var(--accent-soft);color:inherit;border-radius:3px;padding:0 2px
 .dest-btn:hover{border-color:var(--accent);color:var(--accent)}
 .task-note{color:var(--danger);font-size:11px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .task-row.selected{border-color:var(--accent);background:var(--accent-soft)}
+
+/* ---------- 编辑会话 ---------- */
+.edit-list{display:flex;flex-direction:column;gap:8px}
+.edit-item{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:9px;padding:9px 11px;background:var(--bg)}
+.edit-main{flex:1;min-width:0}
+.edit-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.edit-meta{color:var(--muted);font-size:12px;margin-top:2px}
+.edit-error{color:var(--danger);font-size:12px;margin-top:3px;word-break:break-word}
 
 /* ---------- 通用弹层 ---------- */
 .modal{position:fixed;top:0;right:0;bottom:0;left:0;inset:0;background:rgba(10,14,22,.55);display:flex;align-items:center;justify-content:center;padding:24px;z-index:50}
@@ -255,6 +272,26 @@ mark{background:var(--accent-soft);color:inherit;border-radius:3px;padding:0 2px
 .preview-body td{border:1px solid var(--line);padding:6px 8px;vertical-align:top}
 .docx-image{color:var(--muted);border:1px dashed var(--line);border-radius:4px;padding:0 4px;font-size:12px}
 
+/* ---------- pptx 预览 ---------- */
+.preview-body.pptx{padding:18px 22px 34px;background:var(--bg)}
+.pptx-slide{max-width:920px;margin:0 auto 18px;background:#fff;color:#1f2937;border:1px solid #d8dee9;border-radius:10px;padding:16px 20px 20px;box-shadow:0 4px 14px rgba(16,24,40,.06)}
+.pptx-slide-head{display:flex;align-items:center;justify-content:space-between;gap:8px;color:#64748b;font-size:11px;letter-spacing:.05em;margin-bottom:10px}
+.pptx-canvas{min-height:60px}
+.pptx-title{font-size:23px;font-weight:700;line-height:1.35;margin:0 0 14px;color:#111827}
+.pptx-title .pptx-para{margin:0 0 4px;font-weight:700}
+.pptx-text{margin:0 0 10px}
+.pptx-para{white-space:pre-wrap;margin:0 0 5px;line-height:1.65;font-size:15px;color:#1f2937;overflow-wrap:anywhere}
+.pptx-title-line{font-size:23px;font-weight:700;line-height:1.35}
+.pptx-bullet{display:inline-block;min-width:1.1em;color:#2563eb;font-weight:700}
+.pptx-table-wrap{overflow:auto;margin:10px 0}
+.pptx-table{width:100%;border-collapse:collapse;font-size:13px;line-height:1.45}
+.pptx-table td{border:1px solid #d8dee9;padding:6px 8px;vertical-align:top}
+.pptx-table .pptx-text{margin:0}
+.pptx-table .pptx-para{font-size:13px;margin:0 0 2px}
+.pptx-image{display:block;max-width:100%;max-height:360px;object-fit:contain;margin:10px auto;border-radius:4px}
+.pptx-object{display:inline-block;color:#64748b;border:1px dashed #cbd5e1;border-radius:5px;padding:3px 8px;font-size:12px;margin:4px 0}
+.pptx-note{color:#64748b;font-size:12px;padding:10px 2px}
+
 /* ---------- toast ---------- */
 .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,14px);background:#111827;color:#fff;padding:10px 16px;border-radius:9px;font-size:13px;opacity:0;pointer-events:none;transition:all .18s ease;max-width:70vw;z-index:80}
 .toast.show{opacity:1;transform:translate(-50%,0)}
@@ -273,6 +310,10 @@ mark{background:var(--accent-soft);color:inherit;border-radius:3px;padding:0 2px
   .preview-body{padding:16px}
   .preview-body.pdf{height:76vh;padding:0}
   .preview-body .xlsx-table-wrap{max-height:calc(92vh - 220px)}
+  .preview-body.pptx{padding:12px 10px 24px}
+  .pptx-slide{padding:12px 14px 16px;border-radius:8px}
+  .pptx-title{font-size:20px}
+  .pptx-title-line{font-size:20px}
   .upload-pick-hint{flex-basis:100%}
   .upload-selection-head{flex-direction:column;align-items:flex-start;gap:2px}
   .upload-selection-head .form-hint{white-space:normal;text-align:left}
