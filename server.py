@@ -52,6 +52,25 @@ API_DOC = re.compile(r"^/api/docs/(\d+)$")
 API_DOC_OPEN = re.compile(r"^/api/docs/(\d+)/open$")
 API_DOC_PREVIEW = re.compile(r"^/api/docs/(\d+)/preview$")
 API_DOC_PDF = re.compile(r"^/api/docs/(\d+)/pdf$")
+API_DOC_IMAGE = re.compile(r"^/api/docs/(\d+)/image$")
+
+IMAGE_MIME_MAP = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".tiff": "image/tiff",
+    ".tif": "image/tiff",
+}
+
+
+def _image_mime(ext):
+    return IMAGE_MIME_MAP.get(ext, "application/octet-stream")
+
 API_WATCH_SCAN = re.compile(r"^/api/watch/(\d+)/scan$")
 API_TASK = re.compile(r"^/api/tasks/(\d+)$")
 API_EDIT_FINISH = re.compile(r"^/api/edits/([0-9a-f]+)/finish$")
@@ -854,6 +873,18 @@ class App:
                 "size": row["size"],
                 "wps_fallback": ext in (".dps", ".dpt"),
             }
+        image_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg",
+                      ".ico", ".tiff", ".tif")
+        if ext in image_exts:
+            self.touch()
+            return {
+                "ok": True,
+                "kind": "image",
+                "name": row["name"],
+                "size": row["size"],
+                "mime": _image_mime(ext),
+            }
+
         raise ApiError("该格式暂不支持页面内预览")
 
     def preview_pdf(self, doc_id):
@@ -862,6 +893,17 @@ class App:
             raise ApiError("该文档不是 PDF")
         self.touch()
         return row["name"], data
+
+    def preview_image(self, doc_id):
+        row, data = self._decrypted_document(doc_id, 50 * 1024 * 1024)
+        ext = (row["ext"] or "").lower()
+        image_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg",
+                      ".ico", ".tiff", ".tif")
+        if ext not in image_exts:
+            raise ApiError("该文档不是图片")
+        self.touch()
+        return row["name"], data, _image_mime(ext)
+
 
     @staticmethod
     def _launch(path):
@@ -1240,6 +1282,13 @@ class Handler(BaseHTTPRequestHandler):
             name, data = app.preview_pdf(int(match.group(1)))
             disposition = "inline; filename*=UTF-8''%s" % quote(name or "document.pdf")
             self._send(200, data, "application/pdf", {"Content-Disposition": disposition})
+            return
+
+        match = API_DOC_IMAGE.match(path)
+        if method == "GET" and match:
+            name, data, mime = app.preview_image(int(match.group(1)))
+            disposition = "inline; filename*=UTF-8''%s" % quote(name or "image")
+            self._send(200, data, mime, {"Content-Disposition": disposition})
             return
 
         if method == "GET" and path == "/api/edits":

@@ -508,12 +508,12 @@ def main():
 
         # 目录上传过滤：隐藏/临时/非文档文件应被服务端拒绝。
         status, _ = upload(
-            base, finance_id, "图片.png", b"not a document", rel_path="上传/图片.png"
+            base, finance_id, "图片.xyz", b"not a document", rel_path="上传/图片.xyz"
         )
         check("目录上传拒绝非文档文件", status == 400)
         status, _ = upload(base, finance_id, "README", b"no extension")
         check("上传拒绝没有扩展名的文件", status == 400)
-        status, _ = upload(base, finance_id, "图片.png", b"not a document")
+        status, _ = upload(base, finance_id, "图片.xyz", b"not a document")
         check("上传拒绝不在支持列表中的扩展名", status == 400)
         status, _ = upload(
             base, finance_id, "隐藏.docx", docx_bytes, rel_path=".隐藏/隐藏.docx"
@@ -896,7 +896,7 @@ def main():
         new_file = watch_dir / "sub" / "new.txt"
         new_file.write_text("new watch content\n", encoding="utf-8")
         # 这些无关文件不应出现在扫描结果/任务里。
-        (watch_dir / "image.png").write_bytes(b"not a document")
+        (watch_dir / "not_doc.xyz").write_bytes(b"not a document")
         (watch_dir / "old.docx.tmp").write_bytes(b"temp")
         (watch_dir / "~$lock.docx").write_bytes(b"lock")
         hidden_dir = watch_dir / ".hidden"

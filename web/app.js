@@ -13,6 +13,8 @@ const DEFAULT_DOC_EXTENSIONS = [
   '.wps', '.wpt', '.et', '.ett', '.dps', '.dpt',
   '.epub', '.mht', '.mhtml', '.htm', '.html',
   '.vsd', '.vsdx',
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg',
+  '.ico', '.tiff', '.tif',
 ];
 const IGNORED_UPLOAD_NAMES = new Set([
   '.ds_store', 'thumbs.db', 'desktop.ini', '$recycle.bin',
@@ -1375,6 +1377,7 @@ function previewType(name) {
   if (/\.(xlsx|xlsm|et|ett)$/i.test(name)) return 'xlsx';
   if (/\.(pptx|pptm|ppsx|ppsm|potx|potm|dps|dpt)$/i.test(name)) return 'pptx';
   if (/\.pdf$/i.test(name)) return 'pdf';
+  if (/\.(jpg|jpeg|png|gif|webp|bmp|svg|ico|tiff|tif)$/i.test(name)) return 'image';
   return null;
 }
 
@@ -1478,6 +1481,38 @@ async function previewPdf(docId, name) {
   }
 }
 
+
+async function previewImage(docId, name) {
+  const body = $('#previewBody');
+  body.classList.add('image-preview');
+  body.innerHTML = '<div class="preview-note">正在解密图片…</div>';
+  $('#preview').classList.remove('hidden');
+  try {
+    const response = await fetch('/api/docs/' + docId + '/image', { credentials: 'same-origin' });
+    if (!response.ok) {
+      let message = 'HTTP ' + response.status;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch (err) { /* 非 JSON 错误响应 */ }
+      throw new Error(message);
+    }
+    const blob = await response.blob();
+    if (!state.preview || state.preview.id !== docId) return;
+    const url = URL.createObjectURL(blob);
+    state.preview.url = url;
+    body.innerHTML = '';
+    const img = document.createElement('img');
+    img.className = 'preview-image';
+    img.src = url;
+    img.alt = name;
+    img.title = name;
+    body.appendChild(img);
+  } catch (err) {
+    body.innerHTML = '<div class="preview-note error">预览失败：' + esc(err.message) + '</div>';
+  }
+}
+
 async function previewDoc(docId, name) {
   state.preview = { id: docId, name };
   $('#previewTitle').textContent = name;
@@ -1485,6 +1520,7 @@ async function previewDoc(docId, name) {
   body.className = 'preview-body';
   const kind = previewType(name);
   if (kind === 'pdf') return previewPdf(docId, name);
+  if (kind === 'image') return previewImage(docId, name);
   body.innerHTML = '<div class="preview-note">正在解密并解析文档…</div>';
   $('#preview').classList.remove('hidden');
   try {
@@ -1508,6 +1544,7 @@ function closePreview() {
   const body = $('#previewBody');
   body.innerHTML = '';
   body.className = 'preview-body';
+  body.classList.remove('image-preview');
   if (state.preview && state.preview.url) URL.revokeObjectURL(state.preview.url);
   state.preview = null;
 }

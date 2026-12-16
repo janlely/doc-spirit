@@ -111,6 +111,8 @@ DEFAULT_DOCUMENT_EXTENSIONS = (
     ".wps", ".wpt", ".et", ".ett", ".dps", ".dpt",
     ".epub", ".mht", ".mhtml", ".htm", ".html",
     ".vsd", ".vsdx",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg",
+    ".ico", ".tiff", ".tif",
 )
 
 
