@@ -20,6 +20,7 @@ doc-spirit/
 ├── config.py             # 后台配置：监控目录、搜索方法、扩展名等
 ├── templates/            # 新建 Office 文档使用的空白模板
 ├── run.sh                # 启动脚本
+├── install.sh            # 安装到 ~/.doc-spirit 并注册 systemd 用户服务
 ├── web/
 │   ├── index.html        # 页面结构
 │   ├── style.css         # 样式（含深色模式）
@@ -318,10 +319,11 @@ EDIT_UNOBSERVED_TIMEOUT_SECONDS = 600
 tar xzf doc-spirit-<时间>.tar.gz
 cd doc-spirit-<时间>
 python3 dep_check.py          # 必须全部通过
-./run.sh --host 0.0.0.0 --port 8765
+./install.sh                  # 安装到 ~/.doc-spirit，注册并启动 systemd 用户服务
+# 或者直接运行：./run.sh --host 0.0.0.0 --port 8765
 ```
 
-发布包包含 `config.py`、`exporter.py`、`mathrender.py`、`newdoc.py`、`templates/` 和 `scripts/doc-spirit.service`，但不包含 `data/`、`encrypted_test/`、`dist/`、`venv/` 和缓存文件。
+发布包包含 `install.sh`、`config.py`、`exporter.py`、`mathrender.py`、`newdoc.py`、`templates/` 和 `scripts/doc-spirit.service`，但不包含 `data/`、`encrypted_test/`、`dist/`、`venv/` 和缓存文件。`install.sh` 会保留目标机已有的 `data/` 和 `config.py`。
 
 ### Kylin systemd 用户服务（登录后自动启动）
 

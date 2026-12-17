@@ -14,7 +14,7 @@ trap 'rm -rf "$STAGE"' EXIT
 DEST="$STAGE/$NAME"
 mkdir -p "$DEST"
 for item in cipher.py exporter.py mathrender.py newdoc.py preview.py search.py store.py server.py dep_check.py config.py \
-    run.sh README.md tests web templates; do
+    run.sh install.sh README.md tests web templates; do
     cp -R "$ROOT/$item" "$DEST/"
 done
 mkdir -p "$DEST/scripts"
@@ -34,4 +34,6 @@ echo "校验值: $OUT/$NAME.tar.gz.sha256"
 echo
 echo "目标机执行："
 echo "  tar xzf $(basename "$ARCHIVE")"
-echo "  cd $NAME && python3 dep_check.py && python3 server.py"
+echo "  cd $NAME && python3 dep_check.py"
+echo "  ./install.sh                 # 安装到 ~/.doc-spirit 并注册 systemd 用户服务"
+echo "  # 或直接运行：python3 server.py"

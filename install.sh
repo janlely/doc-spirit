@@ -39,8 +39,9 @@ mkdir -p "$INSTALL_DIR"
 # 要拷贝的文件和目录（排除 .git、运行时数据等）
 COPY_ITEMS=(
     server.py cipher.py store.py search.py preview.py dep_check.py
+    exporter.py mathrender.py newdoc.py
     run.sh README.md
-    config.py
+    templates
     web
     tests
     scripts
@@ -84,7 +85,8 @@ info "安装 systemd 用户服务…"
 
 mkdir -p "$SYSTEMD_DIR"
 
-cp $SERVICE_SRC $SYSTEMD_DIR
+SERVICE_REL="${INSTALL_DIR#"$HOME"/}"
+sed "s|%h/doc-spirit|%h/$SERVICE_REL|g" "$SERVICE_SRC" > "$SYSTEMD_DIR/doc-spirit.service"
 
 info "服务文件已写入 $SYSTEMD_DIR/doc-spirit.service"
 
