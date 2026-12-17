@@ -47,7 +47,7 @@ from search import SearchEngine, normalize_search_method
 from store import IMAGE_EXTENSIONS, SourceChangedError, Store
 
 APP_NAME = "Doc Spirit"
-APP_VERSION = "0.9.19"
+APP_VERSION = "1.0.0"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
 
@@ -159,7 +159,7 @@ class App:
                  document_extensions=None, trash_dir=None, show_search_score=True,
                  search_method="RECALL_SORT",
                  edit_close_grace=4.0, edit_min_session=15.0,
-                 edit_unobserved_timeout=600.0):
+                 edit_unobserved_timeout=600.0, import_readme=True):
         self.store = Store(
             data_dir,
             search_mode=search_mode,
@@ -186,6 +186,7 @@ class App:
         self.edit_close_grace = max(0.5, float(edit_close_grace))
         self.edit_min_session = max(0.0, float(edit_min_session))
         self.edit_unobserved_timeout = max(0.0, float(edit_unobserved_timeout))
+        self.import_readme = bool(import_readme)
         self.jobs = {}
         self.jobs_lock = threading.Lock()
         self.active_jobs = 0
@@ -271,7 +272,35 @@ class App:
         self.store.set_meta("verifier", verifier)
         self.provider = provider
         self.verifier = verifier
-        return self._unlock_with_key(key)
+        result = self._unlock_with_key(key)
+        self._import_readme_on_first_setup(key)
+        return result
+
+    def _import_readme_on_first_setup(self, key):
+        """首次初始化时把项目 README.md 放到“全部文档”下。
+
+        已有数据库不会走到 setup()，所以升级安装不会重复添加。导入失败只
+        记录警告，不影响首次设置密码。
+        """
+        if not self.import_readme:
+            return
+        try:
+            if any(doc["name"] == "README.md" for doc in self.store.tree(0)["docs"]):
+                return
+        except Exception:
+            pass
+        path = os.path.join(BASE_DIR, "README.md")
+        if not os.path.isfile(path):
+            return
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+            if data:
+                self.store.import_upload(
+                    io.BytesIO(data), "README.md", 0, "", self.provider, key
+                )
+        except Exception as exc:
+            sys.stderr.write("[setup] 无法导入 README.md：%s\n" % exc)
 
     def unlock(self, password):
         if not self.verifier:
@@ -1420,7 +1449,7 @@ def _static_path(url_path):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DocSpirit/0.9.19"
+    server_version = "DocSpirit/1.0.0"
 
     def log_message(self, fmt, *args):
         if args and str(args[0]).startswith(("4", "5")):
@@ -1923,6 +1952,7 @@ def main(argv=None):
     edit_close_grace = 4.0
     edit_min_session = 15.0
     edit_unobserved_timeout = 600.0
+    import_readme = True
     if config_loaded:
         try:
             config_namespace = runpy.run_path(config_path)
@@ -1952,6 +1982,7 @@ def main(argv=None):
                 )
             except (TypeError, ValueError):
                 edit_unobserved_timeout = 600.0
+            import_readme = bool(config_namespace.get("IMPORT_README_ON_FIRST_SETUP", True))
         except Exception as exc:
             sys.stderr.write("配置文件加载失败：%s\n%s\n" % (config_path, exc))
             return 2
@@ -1973,6 +2004,7 @@ def main(argv=None):
         edit_close_grace=edit_close_grace,
         edit_min_session=edit_min_session,
         edit_unobserved_timeout=edit_unobserved_timeout,
+        import_readme=import_readme,
     )
     if config_loaded:
         sync_summary = app.sync_watch_dirs()

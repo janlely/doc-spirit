@@ -149,6 +149,108 @@ function reportExportResult(exported, failures) {
   }
 }
 
+/* ---------------------------------------------------------------- 邮件助手桥接 */
+const MAIL_BRIDGE_SOURCE = 'doc-spirit-email';
+const MAIL_BRIDGE_REPLY = 'doc-spirit-email-extension';
+let mailRequestSeq = 0;
+
+function mailRequestId(prefix) {
+  mailRequestSeq += 1;
+  return prefix + '-' + Date.now() + '-' + mailRequestSeq;
+}
+
+function mailExtensionPing(timeout) {
+  timeout = timeout || 1000;
+  return new Promise((resolve) => {
+    const requestId = mailRequestId('ping');
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', onMessage);
+      resolve(false);
+    }, timeout);
+
+    function onMessage(event) {
+      if (event.source !== window || event.origin !== location.origin) return;
+      const data = event.data;
+      if (!data || data.source !== MAIL_BRIDGE_REPLY || data.type !== 'pong' ||
+          data.requestId !== requestId) return;
+      settled = true;
+      clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+      resolve(true);
+    }
+
+    window.addEventListener('message', onMessage);
+    window.postMessage({ source: MAIL_BRIDGE_SOURCE, type: 'ping', requestId }, location.origin);
+  });
+}
+
+function mailExtensionRequest(payload, onProgress) {
+  return new Promise((resolve, reject) => {
+    const requestId = mailRequestId('mail');
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', onMessage);
+      reject(new Error('邮件助手没有响应'));
+    }, 5 * 60 * 1000);
+
+    function onMessage(event) {
+      if (event.source !== window || event.origin !== location.origin) return;
+      const data = event.data;
+      if (!data || data.source !== MAIL_BRIDGE_REPLY || data.requestId !== requestId) return;
+
+      if (data.type === 'progress') {
+        if (typeof onProgress === 'function' && data.message) onProgress(data.message);
+        return;
+      }
+
+      if (data.type === 'result') {
+        settled = true;
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        if (data.ok) resolve(data);
+        else reject(new Error(data.error || '邮件助手处理失败'));
+      }
+    }
+
+    window.addEventListener('message', onMessage);
+    window.postMessage({
+      source: MAIL_BRIDGE_SOURCE,
+      type: 'prepare',
+      requestId,
+      payload,
+    }, location.origin);
+  });
+}
+
+async function sendByEmail(docIds, nodeIds) {
+  docIds = docIds || [];
+  nodeIds = nodeIds || [];
+  if (!docIds.length && !nodeIds.length) {
+    setExportStatus('请先选择要发送的文件', 'error');
+    return;
+  }
+
+  setExportStatus('正在准备邮件附件…', 'active');
+  if (!(await mailExtensionPing())) {
+    setExportStatus('未检测到 Doc Spirit 邮件助手扩展，请安装扩展并刷新页面', 'error');
+    return;
+  }
+
+  try {
+    await mailExtensionRequest({ docIds, nodeIds }, (message) => {
+      setExportStatus(message, 'active');
+    });
+    setExportStatus('已打开邮箱写信页，请选择邮件密级并发送', 'done');
+  } catch (err) {
+    setExportStatus('邮件准备失败：' + err.message, 'error');
+  }
+}
+
 async function api(path, options) {
   options = options || {};
   const init = { method: options.method || 'GET', headers: {} };
@@ -743,6 +845,9 @@ function renderBatchToolbar(tb) {
   const exportBtn = toolbarButton('导出', 'ghost', batchExport);
   exportBtn.id = 'batchExportBtn';
   tb.appendChild(exportBtn);
+  const emailBtn = toolbarButton('以邮件发送', 'ghost', batchEmail);
+  emailBtn.id = 'batchEmailBtn';
+  tb.appendChild(emailBtn);
   const deleteBtn = toolbarButton('删除所选', 'danger-ghost', batchDelete);
   deleteBtn.id = 'batchDeleteBtn';
   tb.appendChild(deleteBtn);
@@ -964,6 +1069,8 @@ function updateBatchToolbar() {
   if (moveBtn) moveBtn.disabled = count === 0;
   const exportBtn = $('#batchExportBtn');
   if (exportBtn) exportBtn.disabled = count === 0;
+  const emailBtn = $('#batchEmailBtn');
+  if (emailBtn) emailBtn.disabled = count === 0;
   const deleteBtn = $('#batchDeleteBtn');
   if (deleteBtn) deleteBtn.disabled = count === 0;
   renderBatchTray();
@@ -1112,6 +1219,18 @@ async function batchExport() {
   const docIds = items.filter((item) => item.type === 'doc').map((item) => item.id);
   const nodeIds = items.filter((item) => item.type === 'node').map((item) => item.id);
   await runExport(docIds, nodeIds);
+}
+
+async function emailDoc(doc) {
+  await sendByEmail([doc.id], []);
+}
+
+async function batchEmail() {
+  const items = [...state.batchSelection.values()];
+  if (!items.length) { setExportStatus('请先选择要发送的项目', 'error'); return; }
+  const docIds = items.filter((item) => item.type === 'doc').map((item) => item.id);
+  const nodeIds = items.filter((item) => item.type === 'node').map((item) => item.id);
+  await sendByEmail(docIds, nodeIds);
 }
 
 async function batchMove() {
@@ -1473,6 +1592,7 @@ function openDocMenu(doc, event) {
   items.push({ label: '重命名', action: () => renameDoc(doc.id, doc.name) });
   items.push({ label: '移动到…', action: () => moveDoc(doc.id) });
   items.push({ label: '导出到…', action: () => exportDoc(doc) });
+  items.push({ label: '以邮件发送', action: () => emailDoc(doc) });
   items.push({ sep: true });
   items.push({ label: '删除文档', danger: true, action: () => deleteDoc(doc.id, doc.name) });
   showContextMenu(event, items);

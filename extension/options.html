@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Doc Spirit 邮件助手设置</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f7f9;
+      --panel: #fff;
+      --text: #1f2937;
+      --muted: #6b7280;
+      --border: #d1d5db;
+      --accent: #2563eb;
+      --ok: #15803d;
+      --error: #b91c1c;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111827;
+        --panel: #1f2937;
+        --text: #e5e7eb;
+        --muted: #9ca3af;
+        --border: #374151;
+        --accent: #60a5fa;
+        --ok: #4ade80;
+        --error: #f87171;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 18px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    main {
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 24px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+    }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    p.lead { margin: 0 0 22px; color: var(--muted); }
+    label { display: block; margin: 16px 0 6px; font-weight: 600; }
+    input[type="url"], input[type="text"] {
+      width: 100%;
+      padding: 9px 11px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+    }
+    input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .hint { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
+    details { margin-top: 22px; border-top: 1px solid var(--border); padding-top: 16px; }
+    summary { cursor: pointer; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+    @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 22px; }
+    button {
+      padding: 9px 15px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+      color: var(--text);
+      font: inherit;
+      cursor: pointer;
+    }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button:disabled { opacity: .55; cursor: default; }
+    #status { min-height: 24px; margin-top: 16px; white-space: pre-wrap; }
+    #status.ok { color: var(--ok); }
+    #status.error { color: var(--error); }
+    code { padding: 1px 5px; border-radius: 4px; background: var(--bg); }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Doc Spirit 邮件助手</h1>
+    <p class="lead">配置一次即可。扩展只在你指定的 Doc Spirit 和 WebMail 页面上运行，不保存邮箱密码，也不会自动点击发送。</p>
+
+    <label for="docSpiritUrl">Doc Spirit 地址</label>
+    <input id="docSpiritUrl" type="url" placeholder="http://127.0.0.1:8765" autocomplete="off">
+    <p class="hint">通常是 <code>http://127.0.0.1:8765</code>；如果通过局域网访问，填写实际地址。</p>
+
+    <label for="webmailUrl">WebMail 地址</label>
+    <input id="webmailUrl" type="url" placeholder="https://mail.example.com/webmailgo.php" autocomplete="off">
+    <p class="hint">填写你平时打开 AnyMacro 邮箱的完整地址。扩展会在这个地址上点击“写信”并注入附件。</p>
+
+    <details>
+      <summary>高级：页面元素选择器</summary>
+      <div class="grid">
+        <div>
+          <label for="composeButton">写信按钮</label>
+          <input id="composeButton" type="text" autocomplete="off">
+        </div>
+        <div>
+          <label for="fileInput">附件文件输入框</label>
+          <input id="fileInput" type="text" autocomplete="off">
+        </div>
+        <div>
+          <label for="attachButton">添加附件按钮</label>
+          <input id="attachButton" type="text" autocomplete="off">
+        </div>
+        <div>
+          <label for="securitySelect">密级选择框</label>
+          <input id="securitySelect" type="text" autocomplete="off">
+        </div>
+      </div>
+      <p class="hint">默认值已经按当前 AnyMacro 页面配置好。页面改版后再调整这里。</p>
+    </details>
+
+    <div class="actions">
+      <button id="saveBtn" class="primary" type="button">保存并授权</button>
+      <button id="testBtn" type="button">打开邮箱</button>
+      <button id="clearBtn" type="button">清除待发送附件</button>
+    </div>
+
+    <div id="status" role="status" aria-live="polite"></div>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Doc Spirit 邮件助手",
+  "version": "1.0.0",
+  "description": "把 Doc Spirit 中选中的文件添加到已登录的 AnyMacro 写信页。",
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Doc Spirit 邮件助手"
+  },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": [
+        "docspirit-content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

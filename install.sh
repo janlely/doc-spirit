@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Doc Spirit 安装脚本
-# 把项目安装到 $HOME/.doc-spirit 并以 systemd 用户服务运行。
+# 把项目安装到 $HOME/doc-spirit 并以 systemd 用户服务运行。
 set -euo pipefail
 
-INSTALL_DIR="$HOME/.doc-spirit"
+INSTALL_DIR="$HOME/doc-spirit"
 SERVICE_SRC="scripts/doc-spirit.service"
 SYSTEMD_DIR="$HOME/.config/systemd/user"
 
@@ -43,6 +43,7 @@ COPY_ITEMS=(
     run.sh README.md
     templates
     web
+    extension
     tests
     scripts
 )
@@ -85,8 +86,7 @@ info "安装 systemd 用户服务…"
 
 mkdir -p "$SYSTEMD_DIR"
 
-SERVICE_REL="${INSTALL_DIR#"$HOME"/}"
-sed "s|%h/doc-spirit|%h/$SERVICE_REL|g" "$SERVICE_SRC" > "$SYSTEMD_DIR/doc-spirit.service"
+cp "$SERVICE_SRC" "$SYSTEMD_DIR/doc-spirit.service"
 
 info "服务文件已写入 $SYSTEMD_DIR/doc-spirit.service"
 

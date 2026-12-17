@@ -13,6 +13,10 @@ data/vault/images/，其余文件仍然加密保存。Markdown 编辑器插入�
 
 SHOW_SEARCH_SCORE 控制搜索结果中是否显示相关度分数，默认 True。
 
+IMPORT_README_ON_FIRST_SETUP 控制首次设置主密码时，是否自动把项目根目录的
+README.md 作为文档放到“全部文档”下。只在首次初始化时生效；已有数据库的
+升级安装不会重复添加。默认 True。
+
 SERACH_METHOD 控制搜索方法（变量名沿用 SERACH_METHOD）：
   "RECALL_SORT"  FTS/LIKE 召回后用 difflib 等规则重排，支持错字容错，默认
   "FUZZ"         fzf 式子序列匹配，查询字符必须按顺序出现，不做错字替换
@@ -52,6 +56,9 @@ WATCH_DIRS = [
 # 隐藏文件/目录、WPS/Office 临时文件（~$、.tmp、.bak 等）始终会被跳过。
 # 搜索结果中是否显示相关度分数。设为 False 后只显示文件名、路径和操作按钮。
 SHOW_SEARCH_SCORE = False
+
+# 首次设置主密码时，把项目 README.md 放入“全部文档”；已有数据库不会重复添加。
+IMPORT_README_ON_FIRST_SETUP = True
 
 # 搜索方法：
 #   RECALL_SORT - 当前方法，FTS/LIKE 召回 + difflib 模糊重排，支持错字容错

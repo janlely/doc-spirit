@@ -151,6 +151,69 @@ def wait_job(base, job_id, timeout=60.0):
     return last or {"status": "timeout"}
 
 
+def run_readme_import_test(failures):
+    """独立验证首次 setup 自动导入 README.md，且重复启动不重复导入。"""
+    def check(name, condition, detail=""):
+        print(("PASS  " if condition else "FAIL  ") + name + (("  " + str(detail)) if detail else ""))
+        if not condition:
+            failures.append(name)
+
+    work = Path(tempfile.mkdtemp(prefix="docspirit-readme-test-"))
+    try:
+        from server import App
+
+        data_dir = work / "data"
+        trash_dir = work / "trash"
+        app = App(str(data_dir), trash_dir=str(trash_dir), import_readme=True)
+        try:
+            app.setup("readme-test")
+
+            root_docs = app.store.tree(0)["docs"]
+            readme_docs = [doc for doc in root_docs if doc["name"] == "README.md"]
+            check(
+                "首次初始化自动导入 README.md",
+                len(readme_docs) == 1 and readme_docs[0].get("ext") == ".md",
+                readme_docs,
+            )
+
+            if readme_docs:
+                info = app.prepare_doc_export(readme_docs[0]["id"])
+                try:
+                    with open(info["path"], "rb") as handle:
+                        content = handle.read()
+                finally:
+                    app.cleanup_export(info)
+                expected = (ROOT / "README.md").read_bytes()
+                check(
+                    "导入的 README.md 内容与项目文件一致",
+                    content == expected,
+                    (len(content), len(expected)),
+                )
+            else:
+                check("导入的 README.md 内容与项目文件一致", False, "README 未导入")
+        finally:
+            app.store.close()
+
+        app2 = App(str(data_dir), trash_dir=str(trash_dir), import_readme=True)
+        try:
+            try:
+                app2.setup("readme-test")
+                setup_rejected = False
+            except Exception:
+                setup_rejected = True
+            root_docs = app2.store.tree(0)["docs"]
+            count = len([doc for doc in root_docs if doc["name"] == "README.md"])
+            check(
+                "非首次初始化不会重复导入 README.md",
+                setup_rejected and count == 1,
+                {"setup_rejected": setup_rejected, "readme_count": count},
+            )
+        finally:
+            app2.store.close()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def run_fuzz_config_test(failures):
     """用独立服务验证 SERACH_METHOD=FUZZ 的配置解析与 API 行为。"""
     work = Path(tempfile.mkdtemp(prefix="docspirit-fuzz-test-"))
@@ -159,7 +222,8 @@ def run_fuzz_config_test(failures):
     config_path.write_text(
         "WATCH_DIRS = []\n"
         "SUPPORTED_EXTENSIONS = ['.txt']\n"
-        "SERACH_METHOD = 'FUZZ'\n",
+        "SERACH_METHOD = 'FUZZ'\n"
+        "IMPORT_README_ON_FIRST_SETUP = False\n",
         encoding="utf-8",
     )
     log_path = work / "server.log"
@@ -400,6 +464,7 @@ def main():
         "SUPPORTED_EXTENSIONS = ['.docx', '.txt', '.xlsx', '.pdf', '.pptx', '.wps', '.et', '.dps', '.md', '.png']\n"
         "SHOW_SEARCH_SCORE = False\n"
         "SERACH_METHOD = 'RECALL_SORT'\n"
+        "IMPORT_README_ON_FIRST_SETUP = False\n"
         "EDIT_MIN_SESSION_SECONDS = 3\n"
         "EDIT_CLOSE_GRACE_SECONDS = 0.3\n"
         % (str(watch_dir), str(existing_watch)),
@@ -510,6 +575,21 @@ def main():
             b"function batchExport" in js and "导出到…".encode("utf-8") in js
             and b"function docMenuButton" in js and b"docMenuButton(result)" in js
             and b"batchExportBtn" in js and b"/api/export/directory" in js,
+        )
+        webmail_js = (ROOT / "extension" / "webmail-content.js")
+        webmail_source = webmail_js.read_text(encoding="utf-8") if webmail_js.is_file() else ""
+        check(
+            "邮件助手扩展与前端桥接已接入",
+            b"MAIL_BRIDGE_SOURCE" in js and "以邮件发送".encode("utf-8") in js
+            and b"function sendByEmail" in js and b"batchEmailBtn" in js
+            and (ROOT / "extension" / "manifest.json").is_file()
+            and webmail_js.is_file() and b"input.uploadfile" in webmail_js.read_bytes(),
+        )
+        check(
+            "邮件助手避免重复写信和重复注入附件",
+            "document.querySelector('frameset')" in webmail_source
+            and webmail_source.count("compose.el.click()") == 1
+            and "markPendingHandled(pending)" in webmail_source,
         )
         status, _ = request(base, "GET", "/../server.py")
         check("路径穿越被拒绝", status == 404)
@@ -1692,6 +1772,7 @@ def main():
         log.close()
         shutil.rmtree(work, ignore_errors=True)
 
+    run_readme_import_test(failures)
     run_fuzz_config_test(failures)
 
     print()

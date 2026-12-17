@@ -34,6 +34,7 @@ import traceback
 import zipfile
 
 REQUIRED_FILES = [
+    "README.md",
     "cipher.py",
     "exporter.py",
     "mathrender.py",
@@ -49,6 +50,12 @@ REQUIRED_FILES = [
     "templates/blank.docx",
     "templates/blank.xlsx",
     "templates/blank.pptx",
+    "extension/manifest.json",
+    "extension/background.js",
+    "extension/docspirit-content.js",
+    "extension/webmail-content.js",
+    "extension/webmail-main.js",
+    "extension/options.html",
 ]
 LOCAL_MODULES = ["cipher", "exporter", "mathrender", "newdoc", "preview", "search", "store", "server"]
 STDLIB_MODULES = [
@@ -183,6 +190,17 @@ def check_paths(root, explicit=None):
             fail("文件为空: %s" % name)
         else:
             ok("%s (%d 字节)" % (name, size))
+    manifest_path = os.path.join(root, "extension", "manifest.json")
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        background = manifest.get("background") or {}
+        if manifest.get("manifest_version") != 3 or not background.get("service_worker"):
+            fail("浏览器扩展 manifest.json 不是有效的 MV3 配置")
+        else:
+            ok("浏览器扩展 manifest.json 有效")
+    except Exception as exc:
+        fail("浏览器扩展 manifest.json 无法读取: %s" % exc)
     for name in sorted(set(SHADOW_NAMES)):
         for base in (root, os.getcwd()):
             path = os.path.join(base, name)
