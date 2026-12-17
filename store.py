@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS docs (
     ext TEXT,
     size INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
     vault_name TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_docs_node ON docs(node_id);
@@ -247,6 +248,15 @@ class Store:
         }
         if "import_name" not in columns:
             self.conn.execute("ALTER TABLE watch_files ADD COLUMN import_name TEXT")
+
+        doc_columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(docs)").fetchall()
+        }
+        if "updated_at" not in doc_columns:
+            self.conn.execute("ALTER TABLE docs ADD COLUMN updated_at REAL")
+            self.conn.execute(
+                "UPDATE docs SET updated_at=created_at WHERE updated_at IS NULL"
+            )
 
     @staticmethod
     def _chmod(path, mode):
@@ -661,7 +671,7 @@ class Store:
                     (parent_id,),
                 ).fetchall()
                 doc_rows = self.conn.execute(
-                    "SELECT id, node_id, name, ext, size, created_at FROM docs "
+                    "SELECT id, node_id, name, ext, size, created_at, updated_at FROM docs "
                     "WHERE node_id=? ORDER BY name COLLATE NOCASE",
                     (parent_id,),
                 ).fetchall()
@@ -670,7 +680,7 @@ class Store:
                     "SELECT id, name FROM nodes WHERE parent_id IS NULL ORDER BY name COLLATE NOCASE"
                 ).fetchall()
                 doc_rows = self.conn.execute(
-                    "SELECT id, node_id, name, ext, size, created_at FROM docs "
+                    "SELECT id, node_id, name, ext, size, created_at, updated_at FROM docs "
                     "WHERE node_id IS NULL ORDER BY name COLLATE NOCASE"
                 ).fetchall()
 
@@ -690,6 +700,7 @@ class Store:
                     "ext": row["ext"] or "",
                     "size": row["size"],
                     "created_at": row["created_at"],
+                    "updated_at": row["updated_at"] or row["created_at"],
                 }
                 for row in doc_rows
             ]
@@ -711,7 +722,7 @@ class Store:
                 marks = ",".join("?" * len(chunk))
                 rows.extend(
                     self.conn.execute(
-                        "SELECT id, node_id, name, ext, size, created_at, vault_name "
+                        "SELECT id, node_id, name, ext, size, created_at, updated_at, vault_name "
                         "FROM docs WHERE id IN (%s)" % marks,
                         tuple(chunk),
                     ).fetchall()
@@ -728,7 +739,7 @@ class Store:
                 marks = ",".join("?" * len(chunk))
                 rows.extend(
                     self.conn.execute(
-                        "SELECT id, node_id, name, ext, size, created_at, vault_name "
+                        "SELECT id, node_id, name, ext, size, created_at, updated_at, vault_name "
                         "FROM docs WHERE node_id IN (%s)" % marks,
                         tuple(chunk),
                     ).fetchall()
@@ -737,10 +748,11 @@ class Store:
 
     def _insert_doc_locked(self, name, node_id, size, vault_name):
         ext = os.path.splitext(name)[1].lower()
+        now = time.time()
         cursor = self.conn.execute(
-            "INSERT INTO docs(node_id, name, ext, size, created_at, vault_name) "
-            "VALUES(?, ?, ?, ?, ?, ?)",
-            (node_id, name, ext, size, time.time(), vault_name),
+            "INSERT INTO docs(node_id, name, ext, size, created_at, updated_at, vault_name) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (node_id, name, ext, size, now, now, vault_name),
         )
         doc_id = cursor.lastrowid
         self._insert_fts_locked(doc_id, name)
@@ -1006,7 +1018,8 @@ class Store:
                 os.replace(enc_path, vault_path)
                 self._fsync_dir(self.vault)
                 self.conn.execute(
-                    "UPDATE docs SET size=? WHERE id=?", (info["size"], doc_id)
+                    "UPDATE docs SET size=?, updated_at=? WHERE id=?",
+                    (info["size"], time.time(), doc_id),
                 )
         except Exception:
             try:
@@ -1047,7 +1060,8 @@ class Store:
                 os.replace(enc_path, vault_path)
                 self._fsync_dir(self.vault)
                 self.conn.execute(
-                    "UPDATE docs SET size=? WHERE id=?", (info["size"], doc_id)
+                    "UPDATE docs SET size=?, updated_at=? WHERE id=?",
+                    (info["size"], time.time(), doc_id),
                 )
         except Exception:
             try:
@@ -1181,7 +1195,7 @@ class Store:
         prefix, scope_filter, scope_params = self._scope_sql(scope_node_id)
         sql = (
             prefix
-            + "SELECT d.id, d.node_id, d.name, d.ext, d.size, bm25(docs_fts) AS rank "
+            + "SELECT d.id, d.node_id, d.name, d.ext, d.size, d.created_at, d.updated_at, bm25(docs_fts) AS rank "
             "FROM docs_fts JOIN docs d ON d.id = docs_fts.doc_id "
             "WHERE docs_fts MATCH ?" + scope_filter + " ORDER BY rank LIMIT ?"
         )
@@ -1197,7 +1211,7 @@ class Store:
         prefix, scope_filter, scope_params = self._scope_sql(scope_node_id)
         sql = (
             prefix
-            + "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs d WHERE "
+            + "SELECT id, node_id, name, ext, size, created_at, updated_at, NULL AS rank FROM docs d WHERE "
             + " AND ".join(["d.name LIKE ? ESCAPE '\\'"] * len(terms))
             + scope_filter
             + " LIMIT ?"
@@ -1210,7 +1224,7 @@ class Store:
         prefix, scope_filter, scope_params = self._scope_sql(scope_node_id)
         sql = (
             prefix
-            + "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs d "
+            + "SELECT id, node_id, name, ext, size, created_at, updated_at, NULL AS rank FROM docs d "
             "WHERE 1=1" + scope_filter + " LIMIT ?"
         )
         with self.lock:
@@ -1225,7 +1239,7 @@ class Store:
         while True:
             sql = (
                 prefix
-                + "SELECT id, node_id, name, ext, size, NULL AS rank FROM docs d "
+                + "SELECT id, node_id, name, ext, size, created_at, updated_at, NULL AS rank FROM docs d "
                 "WHERE d.id > ?" + scope_filter + " ORDER BY d.id LIMIT ?"
             )
             with self.lock:

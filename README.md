@@ -4,7 +4,7 @@ Doc Spirit 是一个部署在内网的文档管理、预览和检索工具。后
 
 它适合管理大量制度、方案、报告、表格、演示文稿和扫描件：按文件夹组织，按文件名搜索，在浏览器里预览，或调用本机的 WPS / Office 编辑，关闭后自动加密回写。
 
-当前版本：**1.2.0**
+当前版本：**1.4.1**
 
 ## 主要功能
 
@@ -28,7 +28,7 @@ Doc Spirit 是一个部署在内网的文档管理、预览和检索工具。后
 - 浏览器：Chrome、Edge、Chromium、Firefox 等现代浏览器；
 - 已在麒麟 V10 SP1 / aarch64 环境验证，也可运行在常见 Linux / macOS。
 
-Doc Spirit 只使用 Python 标准库，`preview.py`、`cipher.py`、`store.py` 等都是项目源码，不需要 `pip install`。
+Doc Spirit 后端只使用 Python 标准库，`preview.py`、`cipher.py`、`store.py` 等都是项目源码，不需要 `pip install`。页面内的 docx / pptx / xlsx 预览使用随项目分发的浏览器端库，不需要访问公网 CDN。
 
 ## 快速开始
 
@@ -109,6 +109,7 @@ python3 dep_check.py
 - 顶部面包屑可以快速返回上级；
 - 工具栏可以新建文件夹、新建文档、上传到此层级、进入批量操作；
 - 面包屑和工具栏固定不动，只有下方文件列表滚动；
+- 每个文档显示文件大小和最近更新时间，悬停可查看完整时间；
 - 文件夹行右侧的 `⋯` 菜单提供新建子文件夹、上传、重命名、移动、导出和删除等操作；
 - 文档行右侧的 `⋯` 菜单提供预览、打开、重命名、移动、导出、邮件发送和删除等操作；
 - 支持把文档拖动到文件夹行上移动。
@@ -169,6 +170,14 @@ SERACH_METHOD = "FUZZ"         # fzf 式子序列匹配，字符必须按顺序�
 - 图片：jpg、png、gif、webp、bmp、svg、ico、tiff 等
 
 原生二进制 WPS 文档如果无法页面内解析，会提示使用系统程序打开。
+
+docx、pptx、xlsx 优先使用随项目分发的浏览器端库渲染：
+
+- Word：`docx-preview`，保留段落、字体、表格、图片、页眉页脚和分页；
+- PowerPoint：`PPTXjs v2`，保留形状位置、主题色、图片、表格和图表；
+- Excel：`ExcelJS`，保留单元格样式、合并单元格、列宽、行高和常用数字/日期格式。
+
+首次打开对应类型的预览时才加载这些库。浏览器端渲染失败时会自动回退到服务端简化预览。Excel 含有超过 8 个工作表，或工作表 XML 解压后超过 16 MB 时，会直接使用服务端简化预览，避免大工作簿卡住页面。
 
 ### 编辑
 
@@ -273,7 +282,7 @@ WATCH_DIRS = [
 - `include_existing`：首次扫描是否把已有文件也生成待导入任务，默认 `False`；
 - `enabled`：是否启用，默认 `True`。
 
-默认每 5 秒扫描一次，可在 `config.py` 中用 `WATCH_SCAN_INTERVAL_SECONDS` 调整。页面工具栏的“立即扫描全部”和监控菜单里的“立即扫描”可以手动触发。前端状态约每 6 秒轮询一次，所以文件放入监控目录后，通常几秒到十几秒内会看到待导入任务。
+默认每 5 秒扫描一次，可在 `config.py` 中用 `WATCH_SCAN_INTERVAL_SECONDS` 调整。页面工具栏的“立即扫描全部”和监控菜单里的“立即扫描”可以手动触发。前端状态轮询间隔由 `STATUS_POLL_INTERVAL_SECONDS` 控制，默认 3 秒，所以文件放入监控目录后通常数秒内会看到待导入任务。
 
 扫描发现新文件后，会生成“待导入任务”。可以在页面中：
 
@@ -292,6 +301,7 @@ WATCH_DIRS = [
 |---|---|
 | `WATCH_DIRS` | 监控目录列表 |
 | `WATCH_SCAN_INTERVAL_SECONDS` | 监控目录轮询间隔，默认 5 秒；目录很大时可调大 |
+| `STATUS_POLL_INTERVAL_SECONDS` | 页面状态轮询间隔，默认 3 秒，最小 1 秒 |
 | `SUPPORTED_EXTENSIONS` | 系统接收的文件扩展名，所有上传、目录上传和监控扫描都按它过滤 |
 | `SHOW_SEARCH_SCORE` | 是否在搜索结果中显示相关度分数 |
 | `SERACH_METHOD` | `RECALL_SORT` 或 `FUZZ` |
@@ -314,7 +324,8 @@ python3 server.py \
 
 - `--no-open`：只解密，不调用系统程序，适合测试；
 - `--timeout`：闲置自动锁定时间，默认 600 秒；
-- `--scan-interval`：监控目录扫描间隔，默认读取 `config.py` 的 `WATCH_SCAN_INTERVAL_SECONDS`（默认 5 秒）；命令行参数优先。
+- `--scan-interval`：监控目录扫描间隔，默认读取 `config.py` 的 `WATCH_SCAN_INTERVAL_SECONDS`（默认 5 秒）；命令行参数优先；
+- `--status-poll-interval`：页面状态轮询间隔，默认读取 `config.py` 的 `STATUS_POLL_INTERVAL_SECONDS`（默认 3 秒）；命令行参数优先。
 
 ## 数据、安全与备份
 
@@ -365,6 +376,7 @@ python3 server.py --port 8766
 **预览打不开？**
 
 - 原生二进制 WPS / 加密文档可能需要用系统程序打开；
+- docx / pptx / xlsx 的增强预览需要较新的 Chrome / Edge / Firefox / Safari；库加载失败时会显示简化预览；
 - 检查浏览器是否支持对应的预览类型；
 - 查看服务端日志中的错误信息。
 

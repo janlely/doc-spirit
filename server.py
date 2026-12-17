@@ -47,7 +47,7 @@ from search import SearchEngine, normalize_search_method
 from store import IMAGE_EXTENSIONS, SourceChangedError, Store
 
 APP_NAME = "Doc Spirit"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.4.1"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
 
@@ -55,6 +55,7 @@ API_NODE = re.compile(r"^/api/nodes/(\d+)$")
 API_DOC = re.compile(r"^/api/docs/(\d+)$")
 API_DOC_OPEN = re.compile(r"^/api/docs/(\d+)/open$")
 API_DOC_PREVIEW = re.compile(r"^/api/docs/(\d+)/preview$")
+API_DOC_RAW = re.compile(r"^/api/docs/(\d+)/raw$")
 API_DOC_TEXT = re.compile(r"^/api/docs/(\d+)/text$")
 API_DOC_PDF = re.compile(r"^/api/docs/(\d+)/pdf$")
 API_DOC_EXPORT = re.compile(r"^/api/docs/(\d+)/export$")
@@ -67,6 +68,16 @@ TEXT_EDIT_MAX_BYTES = 5 * 1024 * 1024
 TEXT_EDIT_ENCODINGS = ("utf-8", "utf-8-sig", "gb18030")
 
 MARKDOWN_ASSET_MAX_BYTES = 50 * 1024 * 1024
+
+DOCX_PREVIEW_EXTENSIONS = (".docx", ".wps", ".wpt")
+XLSX_PREVIEW_EXTENSIONS = (".xlsx", ".xlsm", ".et", ".ett")
+PPTX_PREVIEW_EXTENSIONS = (
+    ".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm",
+    ".dps", ".dpt",
+)
+CLIENT_PREVIEW_EXTENSIONS = (
+    DOCX_PREVIEW_EXTENSIONS + XLSX_PREVIEW_EXTENSIONS + PPTX_PREVIEW_EXTENSIONS
+)
 
 IMAGE_MIME_MAP = {
     ".jpg": "image/jpeg",
@@ -163,7 +174,8 @@ class App:
                  document_extensions=None, trash_dir=None, show_search_score=True,
                  search_method="RECALL_SORT",
                  edit_close_grace=4.0, edit_min_session=15.0,
-                 edit_unobserved_timeout=600.0, import_readme=True):
+                 edit_unobserved_timeout=600.0, import_readme=True,
+                 status_poll_interval=3.0):
         self.store = Store(
             data_dir,
             search_mode=search_mode,
@@ -190,6 +202,7 @@ class App:
         self.edit_close_grace = max(0.5, float(edit_close_grace))
         self.edit_min_session = max(0.0, float(edit_min_session))
         self.edit_unobserved_timeout = max(0.0, float(edit_unobserved_timeout))
+        self.status_poll_interval = max(1.0, float(status_poll_interval))
         self.import_readme = bool(import_readme)
         self.jobs = {}
         self.jobs_lock = threading.Lock()
@@ -257,6 +270,7 @@ class App:
             "sqlite": sqlite3.sqlite_version,
             "timeout": self.timeout,
             "scan_interval": self.scan_interval,
+            "status_poll_interval": self.status_poll_interval,
             "active_jobs": active_jobs,
             "active_uploads": active_uploads,
             "active_edits": active_edits,
@@ -1037,12 +1051,32 @@ class App:
             "newline": newline,
         }
 
-    def preview_doc(self, doc_id):
-        row, data = self._decrypted_document(doc_id, 50 * 1024 * 1024)
+    def preview_doc(self, doc_id, client_only=False):
+        self._current_key()
+        row = self.store.get_doc(doc_id)
+        if not row:
+            raise ApiError("文档不存在", 404)
         ext = (row["ext"] or "").lower()
-        docx_exts = (".docx", ".wps", ".wpt")
-        xlsx_exts = (".xlsx", ".xlsm", ".et", ".ett")
-        pptx_exts = (".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".dps", ".dpt")
+        docx_exts = DOCX_PREVIEW_EXTENSIONS
+        xlsx_exts = XLSX_PREVIEW_EXTENSIONS
+        pptx_exts = PPTX_PREVIEW_EXTENSIONS
+        if client_only and ext in CLIENT_PREVIEW_EXTENSIONS:
+            if ext in docx_exts:
+                kind = "docx"
+            elif ext in xlsx_exts:
+                kind = "xlsx"
+            else:
+                kind = "pptx"
+            self.touch()
+            return {
+                "ok": True,
+                "kind": kind,
+                "name": row["name"],
+                "size": row["size"],
+                "raw_url": "/api/docs/%d/raw" % doc_id,
+                "client_only": True,
+            }
+        row, data = self._decrypted_document(doc_id, 50 * 1024 * 1024)
         if ext == ".txt":
             try:
                 html = render_text(data)
@@ -1132,6 +1166,16 @@ class App:
             }
 
         raise ApiError("该格式暂不支持页面内预览")
+
+    def preview_raw(self, doc_id):
+        """返回客户端预览所需的解密原始文件，由浏览器端库负责渲染。"""
+        row, data = self._decrypted_document(doc_id, 50 * 1024 * 1024)
+        ext = (row["ext"] or "").lower()
+        if ext not in CLIENT_PREVIEW_EXTENSIONS:
+            raise ApiError("该文档不支持浏览器端预览")
+        mime = mimetypes.guess_type(row["name"])[0] or "application/octet-stream"
+        self.touch()
+        return row["name"], data, mime
 
     def preview_pdf(self, doc_id):
         row, data = self._decrypted_document(doc_id, 100 * 1024 * 1024)
@@ -1576,7 +1620,7 @@ def _static_path(url_path):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DocSpirit/1.2.0"
+    server_version = "DocSpirit/1.4.1"
 
     def log_message(self, fmt, *args):
         if args and str(args[0]).startswith(("4", "5")):
@@ -1908,7 +1952,15 @@ class Handler(BaseHTTPRequestHandler):
 
         match = API_DOC_PREVIEW.match(path)
         if method == "GET" and match:
-            self._json(200, app.preview_doc(int(match.group(1))))
+            client_only = (query.get("client") or ["0"])[0] in ("1", "true", "yes")
+            self._json(200, app.preview_doc(int(match.group(1)), client_only=client_only))
+            return
+
+        match = API_DOC_RAW.match(path)
+        if method == "GET" and match:
+            name, data, mime = app.preview_raw(int(match.group(1)))
+            disposition = "inline; filename*=UTF-8''%s" % quote(name or "document")
+            self._send(200, data, mime, {"Content-Disposition": disposition})
             return
 
         match = API_DOC_PDF.match(path)
@@ -2066,6 +2118,7 @@ def main(argv=None):
         help="auto=自动检测 FTS5 trigram，不支持时回退 LIKE；like=强制 LIKE 检索",
     )
     parser.add_argument("--scan-interval", type=int, default=None, help="监控目录扫描间隔秒数；默认读取 config.py，未配置时为 5")
+    parser.add_argument("--status-poll-interval", type=float, default=None, help="页面状态轮询间隔秒数；默认读取 config.py，未配置时为 3")
     parser.add_argument("--max-upload-mb", type=int, default=2048, help="单文件上传上限 MB，默认 2048")
     parser.add_argument(
         "--config",
@@ -2086,6 +2139,7 @@ def main(argv=None):
     edit_unobserved_timeout = 600.0
     import_readme = True
     scan_interval = 5
+    status_poll_interval = 3.0
     if config_loaded:
         try:
             config_namespace = runpy.run_path(config_path)
@@ -2120,6 +2174,12 @@ def main(argv=None):
                 scan_interval = max(5, int(config_namespace.get("WATCH_SCAN_INTERVAL_SECONDS", 5)))
             except (TypeError, ValueError):
                 scan_interval = 5
+            try:
+                status_poll_interval = max(
+                    1.0, float(config_namespace.get("STATUS_POLL_INTERVAL_SECONDS", 3))
+                )
+            except (TypeError, ValueError):
+                status_poll_interval = 3.0
         except Exception as exc:
             sys.stderr.write("配置文件加载失败：%s\n%s\n" % (config_path, exc))
             return 2
@@ -2128,6 +2188,8 @@ def main(argv=None):
 
     if args.scan_interval is not None:
         scan_interval = args.scan_interval
+    if args.status_poll_interval is not None:
+        status_poll_interval = max(1.0, args.status_poll_interval)
     app = App(
         args.data_dir,
         timeout=args.timeout,
@@ -2144,6 +2206,7 @@ def main(argv=None):
         edit_min_session=edit_min_session,
         edit_unobserved_timeout=edit_unobserved_timeout,
         import_readme=import_readme,
+        status_poll_interval=status_poll_interval,
     )
     if config_loaded:
         sync_summary = app.sync_watch_dirs()
@@ -2171,6 +2234,7 @@ def main(argv=None):
         )
     )
     print(" 监控扫描: 每 %d 秒" % app.scan_interval)
+    print(" 页面状态刷新: 每 %.1f 秒" % app.status_poll_interval)
     print(" 配置文件: %s" % config_path)
     print(" 监控目录: %d 个（新增 %d / 更新 %d / 移除 %d）" % (
         len(app.store.list_watches()),

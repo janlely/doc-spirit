@@ -18,7 +18,10 @@ README.md 作为文档放到“全部文档”下。只在首次初始化时生�
 升级安装不会重复添加。默认 True。
 
 WATCH_SCAN_INTERVAL_SECONDS 控制监控目录的轮询间隔，默认 5 秒。
-目录很大或网络盘较慢时可以调大；页面状态另有约 6 秒的轮询。
+目录很大或网络盘较慢时可以调大。
+
+STATUS_POLL_INTERVAL_SECONDS 控制页面状态（编辑中、待导入任务等）的
+轮询间隔，默认 3 秒，最小 1 秒。调小可以让状态变化更及时，但会增加请求频率。
 
 SERACH_METHOD 控制搜索方法（变量名沿用 SERACH_METHOD）：
   "RECALL_SORT"  FTS/LIKE 召回后用 difflib 等规则重排，支持错字容错，默认
@@ -53,8 +56,11 @@ WATCH_DIRS = [
     # "/home/user/incoming",
 ]
 
-# 监控目录轮询间隔（秒）。目录很大时可调大；页面另有约 6 秒的状态轮询。
+# 监控目录轮询间隔（秒）。目录很大时可调大。
 WATCH_SCAN_INTERVAL_SECONDS = 5
+
+# 页面状态轮询间隔（秒），控制“编辑中”角标、待导入任务等状态刷新。
+STATUS_POLL_INTERVAL_SECONDS = 3
 
 # 系统支持的文件扩展名（不区分大小写）。
 # 所有上传、目录上传和监控扫描都只接收这些扩展名；没有扩展名的文件会被忽略。

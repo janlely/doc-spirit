@@ -72,6 +72,29 @@ function fmtTime(ts) {
   return d.toLocaleString();
 }
 
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+function fmtRelativeTime(ts) {
+  if (!ts) return '';
+  const date = new Date(ts * 1000);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const diff = now.getTime() - date.getTime();
+  if (diff >= 0 && diff < 60 * 1000) return '刚刚';
+  if (diff >= 0 && diff < 60 * 60 * 1000) {
+    return Math.max(1, Math.floor(diff / 60000)) + ' 分钟前';
+  }
+  const hm = pad2(date.getHours()) + ':' + pad2(date.getMinutes());
+  if (date.toDateString() === now.toDateString()) return '今天 ' + hm;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return '昨天 ' + hm;
+  const md = (date.getMonth() + 1) + '月' + date.getDate() + '日';
+  if (date.getFullYear() === now.getFullYear()) return md + ' ' + hm;
+  return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) + ' ' + hm;
+}
+
 function debounce(fn, wait) {
   let timer = null;
   return function (...args) {
@@ -1666,7 +1689,9 @@ function docRow(doc) {
   name.textContent = doc.name;
   const meta = document.createElement('div');
   meta.className = 'doc-meta';
-  meta.textContent = fmtSize(doc.size) + ' · ' + fmtTime(doc.created_at);
+  const updatedAt = doc.updated_at || doc.created_at;
+  meta.textContent = '大小 ' + fmtSize(doc.size) + ' · 更新于 ' + fmtRelativeTime(updatedAt);
+  meta.title = '文件大小：' + fmtSize(doc.size) + '\n最近更新：' + fmtTime(updatedAt);
   main.append(name, meta);
   const actions = document.createElement('div');
   actions.className = 'row-actions';
@@ -1992,6 +2017,12 @@ function renderSearch(query, results) {
       await selectNode(result.node_id || 0);
     });
     path.appendChild(pathBtn);
+    const resultMeta = document.createElement('span');
+    resultMeta.className = 'result-meta';
+    const resultUpdatedAt = result.updated_at || result.created_at;
+    resultMeta.textContent = '· ' + fmtSize(result.size) + ' · ' + fmtRelativeTime(resultUpdatedAt);
+    resultMeta.title = '文件大小：' + fmtSize(result.size) + '\n最近更新：' + fmtTime(resultUpdatedAt);
+    path.appendChild(resultMeta);
     const resultActions = docActionButtons(result);
     resultActions.classList.add('result-actions');
     resultActions.appendChild(docMenuButton(result));
@@ -2255,6 +2286,7 @@ async function openWithSystem(docId, name) {
       );
     } else if (result.temp) toast('已解密到临时目录：' + result.temp);
     else toast('已解密，但未能调起系统默认程序：' + name, true);
+    await refreshStatus();
   } catch (err) {
     toast(err.message, true);
   }
@@ -2507,9 +2539,16 @@ function renderXlsxPreview(body, data) {
   tabs.className = 'xlsx-tabs';
   const buttons = [];
   const panels = [];
+  const rendered = new Array(sheets.length).fill(false);
+  const renderPanel = (index) => {
+    if (rendered[index]) return;
+    panels[index].innerHTML = sheets[index].html || '';
+    rendered[index] = true;
+  };
   const activate = (index) => {
     buttons.forEach((button, i) => button.classList.toggle('active', i === index));
     panels.forEach((panel, i) => panel.classList.toggle('hidden', i !== index));
+    renderPanel(index);
   };
   sheets.forEach((sheet, index) => {
     const tab = document.createElement('button');
@@ -2523,10 +2562,10 @@ function renderXlsxPreview(body, data) {
 
     const panel = document.createElement('div');
     panel.className = 'xlsx-panel' + (index === 0 ? '' : ' hidden');
-    panel.innerHTML = sheet.html;
     panelWrap.appendChild(panel);
     panels.push(panel);
   });
+  renderPanel(0);
   if (sheets.length > 1) body.appendChild(tabs);
   body.appendChild(panelWrap);
   if (data.truncated_sheets) {
@@ -2534,6 +2573,227 @@ function renderXlsxPreview(body, data) {
     note.className = 'xlsx-note';
     note.textContent = '另有 ' + data.truncated_sheets + ' 个工作表未显示。';
     body.appendChild(note);
+  }
+}
+
+/* ---------------------------------------------------------------- 浏览器端文档预览 */
+const previewLibraryLoads = new Map();
+
+function loadPreviewScript(src) {
+  if (previewLibraryLoads.has(src)) return previewLibraryLoads.get(src);
+  const promise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      previewLibraryLoads.delete(src);
+      reject(new Error('加载预览组件失败：' + src));
+    };
+    document.head.appendChild(script);
+  });
+  previewLibraryLoads.set(src, promise);
+  return promise;
+}
+
+async function ensureDocxPreview() {
+  if (!window.JSZip) await loadPreviewScript('/vendor/jszip/jszip.min.js');
+  if (!window.docx || typeof window.docx.renderAsync !== 'function') {
+    await loadPreviewScript('/vendor/docx-preview/docx-preview.min.js');
+  }
+  if (!window.docx || typeof window.docx.renderAsync !== 'function') {
+    throw new Error('docx-preview 未能加载');
+  }
+}
+
+async function ensurePptxPreview() {
+  if (!window.PPTXjs || typeof window.PPTXjs.PptxViewer !== 'function') {
+    await loadPreviewScript('/vendor/pptxjs/pptxjs.umd.js');
+  }
+  if (!window.PPTXjs || typeof window.PPTXjs.PptxViewer !== 'function') {
+    throw new Error('PPTXjs 未能加载');
+  }
+}
+
+function isCurrentPreview(docId) {
+  return !!(state.preview && state.preview.id === docId);
+}
+
+async function fetchPreviewRaw(docId) {
+  const response = await fetch('/api/docs/' + docId + '/raw', {
+    credentials: 'same-origin',
+    headers: { Accept: 'application/octet-stream' },
+  });
+  if (!response.ok) {
+    let message = 'HTTP ' + response.status;
+    try {
+      const payload = await response.json();
+      if (payload && payload.error) message = payload.error;
+    } catch (err) { /* 非 JSON 错误响应 */ }
+    if (response.status === 401) showGate('unlock');
+    throw new Error(message);
+  }
+  return response.arrayBuffer();
+}
+
+async function previewServerFallback(docId, body, reason, noteText) {
+  if (!isCurrentPreview(docId)) return;
+  try {
+    const data = await api('/api/docs/' + docId + '/preview');
+    if (!isCurrentPreview(docId)) return;
+    body.className = 'preview-body';
+    body.innerHTML = '';
+    if (data.kind === 'xlsx') {
+      renderXlsxPreview(body, data);
+    } else if (data.kind === 'pptx') {
+      body.classList.add('pptx');
+      body.innerHTML = data.html || '';
+    } else if (data.kind === 'docx') {
+      body.classList.add('docx');
+      body.innerHTML = data.html || '';
+    } else if (data.html) {
+      body.innerHTML = data.html;
+    } else {
+      throw new Error('没有可用的简化预览');
+    }
+    const note = document.createElement('div');
+    note.className = 'preview-note';
+    note.textContent = noteText || ('浏览器增强预览失败，以下为简化预览：' + reason);
+    body.insertBefore(note, body.firstChild);
+  } catch (fallbackError) {
+    if (!isCurrentPreview(docId)) return;
+    body.className = 'preview-body';
+    body.innerHTML = '<div class="preview-note error">预览失败：' + esc(reason) +
+      '；简化预览也不可用：' + esc(fallbackError.message) + '</div>';
+  }
+}
+
+async function previewDocxClient(docId, body) {
+  body.classList.add('docx');
+  body.innerHTML = '<div class="preview-note">正在解密并加载 Word 预览…</div>';
+  try {
+    const bytes = await fetchPreviewRaw(docId);
+    if (!isCurrentPreview(docId)) return;
+    await ensureDocxPreview();
+    if (!isCurrentPreview(docId)) return;
+    body.innerHTML = '';
+    const container = document.createElement('div');
+    container.className = 'docx-client';
+    body.appendChild(container);
+    await window.docx.renderAsync(bytes, container, null, {
+      className: 'docx',
+      inWrapper: true,
+      breakPages: true,
+      ignoreLastRenderedPageBreak: false,
+      renderHeaders: true,
+      renderFooters: true,
+      renderFootnotes: true,
+      renderEndnotes: true,
+      renderAltChunks: false,
+      useBase64URL: true,
+    });
+    if (!isCurrentPreview(docId)) container.remove();
+  } catch (err) {
+    if (!isCurrentPreview(docId)) return;
+    await previewServerFallback(docId, body, err.message);
+  }
+}
+
+async function previewPptxClient(docId, body) {
+  body.classList.add('pptx');
+  body.innerHTML = '<div class="preview-note">正在解密并加载演示文稿…</div>';
+  try {
+    const bytes = await fetchPreviewRaw(docId);
+    if (!isCurrentPreview(docId)) return;
+    await ensurePptxPreview();
+    if (!isCurrentPreview(docId)) return;
+    body.innerHTML = '';
+    const container = document.createElement('div');
+    container.className = 'pptx-client';
+    body.appendChild(container);
+    const viewer = new window.PPTXjs.PptxViewer(container, {
+      mode: 'list',
+      scale: 'fit',
+      keyboard: false,
+      themeProcess: true,
+      mediaProcess: false,
+      skipHiddenSlides: false,
+    });
+    state.preview.viewer = viewer;
+    await viewer.load(bytes);
+    if (!isCurrentPreview(docId)) {
+      try { viewer.destroy(); } catch (err) { /* ignore */ }
+      container.remove();
+    }
+  } catch (err) {
+    if (!isCurrentPreview(docId)) return;
+    const viewer = state.preview && state.preview.viewer;
+    if (viewer) {
+      try { viewer.destroy(); } catch (destroyError) { /* ignore */ }
+      state.preview.viewer = null;
+    }
+    await previewServerFallback(docId, body, err.message);
+  }
+}
+
+async function ensureJSZip() {
+  if (!window.JSZip) await loadPreviewScript('/vendor/jszip/jszip.min.js');
+  if (!window.JSZip) throw new Error('JSZip 未能加载');
+}
+
+async function ensureXlsxPreview() {
+  if (!window.ExcelJS || typeof window.ExcelJS.Workbook !== 'function') {
+    await loadPreviewScript('/vendor/exceljs/exceljs.min.js');
+  }
+  if (!window.ExcelJS || typeof window.ExcelJS.Workbook !== 'function') {
+    throw new Error('ExcelJS 未能加载');
+  }
+  if (!window.DocSpiritExcel || typeof window.DocSpiritExcel.buildExcelPreview !== 'function') {
+    throw new Error('Excel 预览辅助脚本未能加载');
+  }
+}
+
+async function inspectXlsxComplexity(bytes) {
+  await ensureJSZip();
+  const zip = await window.JSZip.loadAsync(bytes);
+  const names = Object.keys(zip.files).filter((name) => (
+    /^xl\/worksheets\/[^/]+\.xml$/i.test(name) && !zip.files[name].dir
+  ));
+  let uncompressed = 0;
+  for (const name of names) {
+    const entry = zip.files[name];
+    const data = entry && entry._data;
+    uncompressed += Number(data && data.uncompressedSize) || 0;
+  }
+  return { sheets: names.length, uncompressed };
+}
+
+async function previewXlsxClient(docId, body) {
+  body.classList.add('xlsx');
+  body.innerHTML = '<div class="preview-note">正在解密并解析工作簿…大文件可能需要几秒。</div>';
+  try {
+    const bytes = await fetchPreviewRaw(docId);
+    if (!isCurrentPreview(docId)) return;
+    const complexity = await inspectXlsxComplexity(bytes);
+    if (!isCurrentPreview(docId)) return;
+    if (complexity.sheets > 8 || complexity.uncompressed > 16 * 1024 * 1024) {
+      await previewServerFallback(
+        docId,
+        body,
+        '工作表较多或内容较大',
+        '这个工作簿包含较多工作表或内容较大，已自动使用简化预览。'
+      );
+      return;
+    }
+    await ensureXlsxPreview();
+    if (!isCurrentPreview(docId)) return;
+    const workbook = new window.ExcelJS.Workbook();
+    await workbook.xlsx.load(bytes);
+    if (!isCurrentPreview(docId)) return;
+    renderXlsxPreview(body, window.DocSpiritExcel.buildExcelPreview(workbook));
+  } catch (err) {
+    if (!isCurrentPreview(docId)) return;
+    await previewServerFallback(docId, body, err.message);
   }
 }
 
@@ -2621,17 +2881,14 @@ async function previewDoc(docId, name) {
   body.innerHTML = '<div class="preview-note">正在解密并解析文档…</div>';
   $('#preview').classList.remove('hidden');
   try {
-    const data = await api('/api/docs/' + docId + '/preview');
-    if (!state.preview || state.preview.id !== docId) return;
-    if (data.kind === 'xlsx') {
-      renderXlsxPreview(body, data);
-    } else if (data.kind === 'pptx') {
-      body.classList.add('pptx');
-      body.innerHTML = data.html;
-    } else {
-      body.innerHTML = data.html;
-    }
+    const data = await api('/api/docs/' + docId + '/preview?client=1');
+    if (!isCurrentPreview(docId)) return;
+    if (data.kind === 'docx') return await previewDocxClient(docId, body);
+    if (data.kind === 'xlsx') return await previewXlsxClient(docId, body);
+    if (data.kind === 'pptx') return await previewPptxClient(docId, body);
+    body.innerHTML = data.html || '';
   } catch (err) {
+    if (!isCurrentPreview(docId)) return;
     body.innerHTML = '<div class="preview-note error">预览失败：' + esc(err.message) + '</div>';
   }
 }
@@ -2642,7 +2899,12 @@ function closePreview() {
   body.innerHTML = '';
   body.className = 'preview-body';
   body.classList.remove('image-preview');
-  if (state.preview && state.preview.url) URL.revokeObjectURL(state.preview.url);
+  if (state.preview) {
+    if (state.preview.viewer) {
+      try { state.preview.viewer.destroy(); } catch (err) { /* ignore */ }
+    }
+    if (state.preview.url) URL.revokeObjectURL(state.preview.url);
+  }
   state.preview = null;
 }
 
@@ -3588,6 +3850,8 @@ function showJobDialog(jobId, total) {
 /* ---------------------------------------------------------------- 轮询 / 键盘 */
 function startPolling() {
   stopPolling();
+  const seconds = Number(state.status && state.status.status_poll_interval);
+  const interval = (Number.isFinite(seconds) && seconds > 0 ? Math.max(1, seconds) : 6) * 1000;
   state.pollTimer = setInterval(async () => {
     try {
       const info = await api('/api/status');
@@ -3608,7 +3872,7 @@ function startPolling() {
         await loadWatches();
       }
     } catch (err) { /* ignore polling errors */ }
-  }, 6000);
+  }, interval);
 }
 
 function stopPolling() {

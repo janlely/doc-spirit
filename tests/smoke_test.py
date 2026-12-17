@@ -374,7 +374,28 @@ def make_docx(path):
         "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>单元格</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
         "</w:body></w:document>"
     )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        "</Types>"
+    )
+    package_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    document_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>'
+    )
     with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", package_rels)
+        archive.writestr("word/_rels/document.xml.rels", document_rels)
         archive.writestr("word/document.xml", xml)
 
 
@@ -461,11 +482,35 @@ def make_pptx(path):
         "<p:txBody><a:p><a:r><a:t>第二页正文</a:t></a:r></a:p></p:txBody></p:sp>"
         "</p:spTree></p:cSld></p:sld>"
     )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+        '<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+        '<Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+        "</Types>"
+    )
+    package_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
+        "</Relationships>"
+    )
+    empty_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>'
+    )
     with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", package_rels)
         archive.writestr("ppt/presentation.xml", presentation)
         archive.writestr("ppt/_rels/presentation.xml.rels", rels)
         archive.writestr("ppt/slides/slide1.xml", slide1)
         archive.writestr("ppt/slides/slide2.xml", slide2)
+        archive.writestr("ppt/slides/_rels/slide1.xml.rels", empty_rels)
+        archive.writestr("ppt/slides/_rels/slide2.xml.rels", empty_rels)
 
 
 def make_pdf(path):
@@ -531,6 +576,7 @@ def main():
         "IMPORT_README_ON_FIRST_SETUP = False\n"
         "EDIT_MIN_SESSION_SECONDS = 3\n"
         "EDIT_CLOSE_GRACE_SECONDS = 0.3\n"
+        "STATUS_POLL_INTERVAL_SECONDS = 4\n"
         % (str(watch_dir), str(existing_watch)),
         encoding="utf-8",
     )
@@ -607,6 +653,26 @@ def main():
             and b"toolbarButton('\xe6\x89\xb9\xe9\x87\x8f\xe6\x93\x8d\xe4\xbd\x9c', 'ghost', enterBatchMode)" in js,
         )
         check("PPTX / WPS 预览入口已接入前端", b"pptx" in js and b"wps" in js and b"dps" in js)
+        excel_utils = (ROOT / "web" / "excel-preview-utils.js").read_bytes()
+        check(
+            "docx / pptx / xlsx 使用浏览器端预览库",
+            b"docx.renderAsync" in js and b"PPTXjs.PptxViewer" in js
+            and b"/preview?client=1" in js and b"ExcelJS.Workbook" in js
+            and b"function buildExcelPreview" in excel_utils
+            and b"inspectXlsxComplexity" in js,
+        )
+        vendor_files = (
+            "web/vendor/jszip/jszip.min.js",
+            "web/vendor/docx-preview/docx-preview.min.js",
+            "web/vendor/pptxjs/pptxjs.umd.js",
+            "web/vendor/pptxjs/pptxjs.css",
+            "web/vendor/exceljs/exceljs.min.js",
+            "web/excel-preview-utils.js",
+        )
+        check(
+            "浏览器端预览依赖已随项目分发",
+            all((ROOT / rel).is_file() and (ROOT / rel).stat().st_size > 1000 for rel in vendor_files),
+        )
         status, css = request(base, "GET", "/style.css")
         check("独立 style.css 可访问", status == 200 and b"--accent" in css and b"scrollbar-width:none" in css)
         check(
@@ -639,6 +705,19 @@ def main():
             b"function batchExport" in js and "导出到…".encode("utf-8") in js
             and b"function docMenuButton" in js and b"docMenuButton(result)" in js
             and b"batchExportBtn" in js and b"/api/export/directory" in js,
+        )
+        check(
+            "文档列表显示大小和相对更新时间",
+            b"function fmtRelativeTime" in js and b"updated_at" in js
+            and "大小 ".encode("utf-8") in js and "更新于 ".encode("utf-8") in js,
+        )
+        check(
+            "页面状态轮询间隔由后端配置控制",
+            b"status_poll_interval" in js and b"}, 6000);" not in js,
+        )
+        check(
+            "打开系统编辑文档后立即刷新编辑状态",
+            b"    await refreshStatus();\n  } catch (err) {" in js,
         )
         check(
             "目录菜单包含导出入口",
@@ -699,6 +778,11 @@ def main():
             "状态接口返回搜索方法",
             info.get("search_method") == "RECALL_SORT",
             info.get("search_method"),
+        )
+        check(
+            "状态接口返回页面轮询间隔",
+            info.get("status_poll_interval") == 4,
+            info.get("status_poll_interval"),
         )
 
         # ---------------------------------------------------- 层级
@@ -1180,6 +1264,18 @@ def main():
                 status == 200 and text_info.get("text") == saved_text,
                 text_info,
             )
+            status, project_tree = request(
+                base, "GET", "/api/tree?parent_id=%d" % project_id
+            )
+            txt_row = next(
+                (item for item in project_tree.get("docs", []) if item.get("id") == txt_id),
+                {},
+            )
+            check(
+                "纯文本保存后更新时间刷新",
+                txt_row.get("updated_at", 0) > txt_row.get("created_at", 0),
+                txt_row,
+            )
             status, txt_preview = request(base, "GET", "/api/docs/%d/preview" % txt_id)
             check(
                 "纯文本页面内预览",
@@ -1278,6 +1374,13 @@ def main():
             "FTS/长词搜索",
             status == 200 and any("财务报告" in item["name"] for item in result["results"]),
             [(item["name"], item["score"]) for item in result.get("results", [])],
+        )
+        first_result = (result.get("results") or [{}])[0]
+        check(
+            "搜索结果包含文件大小和更新时间",
+            first_result.get("updated_at", 0) > 0
+            and first_result.get("size", 0) > 0,
+            first_result,
         )
         status, result = search("财务")
         check(
@@ -1382,6 +1485,8 @@ def main():
                         "name": name,
                         "ext": Path(name).suffix,
                         "size": 0,
+                        "created_at": 0.0,
+                        "updated_at": 0.0,
                         "rank": None,
                     }
                     for index, name in enumerate(names, 1)
@@ -1527,6 +1632,28 @@ def main():
             and "<script" not in xlsx_html.lower(),
             xlsx_html[:160],
         )
+        for label, doc_id, expected_kind, source in (
+            ("docx", docx_id, "docx", docx_bytes),
+            ("pptx", pptx_id, "pptx", pptx_bytes),
+            ("xlsx", xlsx_id, "xlsx", xlsx_bytes),
+        ):
+            status, client_preview = request(
+                base, "GET", "/api/docs/%d/preview?client=1" % doc_id
+            )
+            raw_url = client_preview.get("raw_url", "") if isinstance(client_preview, dict) else ""
+            check(
+                "%s 浏览器端预览返回原始文件地址" % label,
+                status == 200 and client_preview.get("client_only") is True
+                and client_preview.get("kind") == expected_kind
+                and raw_url == "/api/docs/%d/raw" % doc_id,
+                client_preview,
+            )
+            status, headers, raw_body = request_raw(base, raw_url)
+            check(
+                "%s 原始文件接口返回相同内容" % label,
+                status == 200 and raw_body == source,
+                (status, headers.get("Content-Type"), len(raw_body)),
+            )
         status, headers, pdf_body = request_raw(base, "/api/docs/%d/pdf" % pdf_id)
         check(
             "PDF 页面内预览接口",

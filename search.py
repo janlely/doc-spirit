@@ -172,6 +172,8 @@ class SearchEngine:
                     "name": row["name"],
                     "ext": row["ext"] or "",
                     "size": row["size"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"] or row["created_at"],
                     "path": paths.get(node_id, []) if node_id else [],
                     "path_ids": path_ids.get(node_id, []) if node_id else [],
                     "score": int(round(min(score, 1.0) * 100)),
