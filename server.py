@@ -47,7 +47,7 @@ from search import SearchEngine, normalize_search_method
 from store import IMAGE_EXTENSIONS, SourceChangedError, Store
 
 APP_NAME = "Doc Spirit"
-APP_VERSION = "0.9.17"
+APP_VERSION = "0.9.19"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
 
@@ -87,7 +87,7 @@ def _image_mime(ext):
 
 
 def is_plain_image_row(row):
-    return Store.is_plain_image(row["ext"] if "ext" in row.keys() else "", row["vault_name"])
+    return Store.is_plain_image(row["ext"] if "ext" in row.keys() else "")
 
 API_WATCH_SCAN = re.compile(r"^/api/watch/(\d+)/scan$")
 API_TASK = re.compile(r"^/api/tasks/(\d+)$")
@@ -290,11 +290,6 @@ class App:
         with self.state_lock:
             self.key = key
             self.last_active = time.time()
-        try:
-            self.store.migrate_plain_images(self.provider, key)
-        except Exception:
-            # 迁移失败不应阻止解锁；旧图片仍可按密文读取。
-            pass
         return {"ok": True, "locked": False}
 
     def lock(self):
@@ -1162,7 +1157,7 @@ class App:
         source = os.path.join(self.store.vault, row["vault_name"])
         if not os.path.isfile(source):
             raise ApiError("文档文件缺失", 404)
-        if self.store.is_plain_image(row["ext"], row["vault_name"]):
+        if self.store.is_plain_image(row["ext"]):
             return {
                 "path": source,
                 "name": name,
@@ -1425,7 +1420,7 @@ def _static_path(url_path):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DocSpirit/0.9.17"
+    server_version = "DocSpirit/0.9.19"
 
     def log_message(self, fmt, *args):
         if args and str(args[0]).startswith(("4", "5")):

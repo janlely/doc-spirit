@@ -179,7 +179,7 @@ def export_manifest(store, manifest, target_dir, provider, key):
                 dest_dir, ".docspirit-export-" + uuid.uuid4().hex + ".tmp"
             )
             try:
-                if store.is_plain_image(row["ext"], row["vault_name"]):
+                if store.is_plain_image(row["ext"]):
                     shutil.copyfile(source, temp_path)
                 else:
                     provider.decrypt_stream(source, temp_path, key)

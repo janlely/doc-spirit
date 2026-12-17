@@ -1081,115 +1081,11 @@ function reportBatchResult(action, success, failures) {
   );
 }
 
-function canUseDirectoryPicker() {
-  return typeof window.showDirectoryPicker === 'function' && window.isSecureContext;
-}
-
-async function chooseExportDirectory() {
-  try {
-    return await window.showDirectoryPicker({ mode: 'readwrite', id: 'docspirit-export' });
-  } catch (err) {
-    if (err && err.name === 'AbortError') return null;
-    throw err;
-  }
-}
-
-async function exportDirectoryHandle(root, parts) {
-  let dir = root;
-  for (const part of parts) {
-    dir = await dir.getDirectoryHandle(part, { create: true });
-  }
-  return dir;
-}
-
-async function writeExportResponse(root, file, response) {
-  const parts = (file.path && file.path.length) ? file.path : [file.name || 'document'];
-  const dir = await exportDirectoryHandle(root, parts.slice(0, -1));
-  const handle = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-  const writable = await handle.createWritable();
-  try {
-    if (response.body && response.body.getReader) {
-      const reader = response.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        await writable.write(value);
-      }
-    } else {
-      await writable.write(await response.blob());
-    }
-    await writable.close();
-  } catch (err) {
-    try { await writable.abort(); } catch (ignore) { /* ignore */ }
-    throw err;
-  }
-}
-
-async function exportError(response) {
-  if (response.status === 401) showGate('unlock');
-  let message = 'HTTP ' + response.status;
-  try {
-    const data = await response.json();
-    if (data && data.error) message = data.error;
-  } catch (err) { /* ignore */ }
-  return new Error(message);
-}
-
-async function exportManifestWithPicker(root, files) {
-  let exported = 0;
-  const failures = [];
-  for (let index = 0; index < files.length; index += 1) {
-    const file = files[index];
-    setExportStatus(
-      '正在导出 ' + (index + 1) + '/' + files.length + '：' + file.name,
-      'active'
-    );
-    try {
-      const response = await fetch('/api/docs/' + file.doc_id + '/export');
-      if (!response.ok) throw await exportError(response);
-      await writeExportResponse(root, file, response);
-      exported += 1;
-    } catch (err) {
-      failures.push(file.name + '：' + err.message);
-    }
-  }
-  reportExportResult(exported, failures);
-}
-
 async function runExport(docIds, nodeIds) {
   const body = {
     doc_ids: docIds || [],
     node_ids: nodeIds || [],
   };
-  setExportStatus('准备导出…', 'active');
-  if (canUseDirectoryPicker()) {
-    let root;
-    try {
-      root = await chooseExportDirectory();
-    } catch (err) {
-      setExportStatus('导出失败：' + err.message, 'error');
-      return;
-    }
-    if (!root) {
-      clearExportStatus();
-      return;
-    }
-    let manifest;
-    try {
-      manifest = await api('/api/export/manifest', { method: 'POST', body });
-    } catch (err) {
-      setExportStatus('导出失败：' + err.message, 'error');
-      return;
-    }
-    if (!manifest.files || !manifest.files.length) {
-      setExportStatus('没有可导出的文档', 'error');
-      return;
-    }
-    await exportManifestWithPicker(root, manifest.files);
-    return;
-  }
-
-  // Firefox / Safari / 非安全上下文：由服务器弹出原生目录选择器并写入。
   setExportStatus('请选择导出目录…', 'active');
   try {
     const result = await api('/api/export/directory', { method: 'POST', body });

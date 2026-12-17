@@ -798,12 +798,9 @@ class Store:
             pass
 
     @staticmethod
-    def is_plain_image(ext, vault_name):
-        """图片以明文保存；旧版本已加密的 .dsp 图片仍走解密读取。"""
-        vault_name = vault_name or ""
-        return vault_name.startswith("images/") or (
-            (ext or "").lower() in IMAGE_EXTENSIONS and not vault_name.endswith(".dsp")
-        )
+    def is_plain_image(ext):
+        """图片一律以明文保存，不参与加解密。"""
+        return (ext or "").lower() in IMAGE_EXTENSIONS
 
     def _store_plain_image(self, source, ext, expected_size=None):
         """把图片原样写入 vault/images，不做加密。返回 (vault_name, size)。"""
@@ -840,51 +837,6 @@ class Store:
                 pass
             raise
 
-    def migrate_plain_images(self, provider, key):
-        """把旧版本加密保存的图片迁移为明文图片，失败时保留原文件。"""
-        with self.lock:
-            rows = self.conn.execute(
-                "SELECT id, ext, vault_name FROM docs WHERE vault_name LIKE '%.dsp'"
-            ).fetchall()
-        migrated = 0
-        for row in rows:
-            ext = (row["ext"] or "").lower()
-            if ext not in IMAGE_EXTENSIONS:
-                continue
-            src = os.path.join(self.vault, row["vault_name"])
-            if not os.path.isfile(src):
-                continue
-            temp_path = os.path.join(self.vault, ".migrate-" + uuid.uuid4().hex + ".tmp")
-            vault_name = "images/%s%s" % (uuid.uuid4().hex, ext)
-            dst = os.path.join(self.vault, vault_name)
-            try:
-                provider.decrypt_stream(src, temp_path, key)
-                size = os.path.getsize(temp_path)
-                self._chmod(temp_path, 0o600)
-                os.replace(temp_path, dst)
-                self._fsync_dir(self.images)
-                with self.lock, self.conn:
-                    cur = self.conn.execute(
-                        "UPDATE docs SET vault_name=?, size=? WHERE id=? AND vault_name=?",
-                        (vault_name, size, row["id"], row["vault_name"]),
-                    )
-                    if cur.rowcount != 1:
-                        raise ValueError("图片已发生变化")
-                try:
-                    os.remove(src)
-                except OSError:
-                    pass
-                migrated += 1
-            except Exception:
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
-                try:
-                    os.remove(dst)
-                except OSError:
-                    pass
-        return migrated
 
     # ------------------------------------------------------------ Markdown 图片资源
     def import_image_asset(self, reader, expected_size=None):

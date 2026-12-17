@@ -509,7 +509,7 @@ def main():
             "文档导出与搜索结果菜单已接入前端",
             b"function batchExport" in js and "导出到…".encode("utf-8") in js
             and b"function docMenuButton" in js and b"docMenuButton(result)" in js
-            and b"batchExportBtn" in js and b"/api/export/manifest" in js,
+            and b"batchExportBtn" in js and b"/api/export/directory" in js,
         )
         status, _ = request(base, "GET", "/../server.py")
         check("路径穿越被拒绝", status == 404)
