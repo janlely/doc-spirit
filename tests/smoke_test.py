@@ -214,6 +214,64 @@ def run_readme_import_test(failures):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def run_export_picker_fallback_test(failures):
+    """系统目录选择器缺失时应返回可回退标记，并支持直接指定目标目录。"""
+    def check(name, condition, detail=""):
+        print(("PASS  " if condition else "FAIL  ") + name + (("  " + str(detail)) if detail else ""))
+        if not condition:
+            failures.append(name)
+
+    work = Path(tempfile.mkdtemp(prefix="docspirit-export-picker-test-"))
+    try:
+        import server as server_module
+        from server import App
+
+        app = App(
+            str(work / "data"),
+            trash_dir=str(work / "trash"),
+            import_readme=False,
+        )
+        original_run = server_module.subprocess.run
+
+        def missing_picker(*args, **kwargs):
+            raise FileNotFoundError("picker missing")
+
+        try:
+            app.setup("picker-test")
+            doc = app.create_doc(None, "导出测试.txt")
+            server_module.subprocess.run = missing_picker
+            result = app.export_to_directory(
+                {"doc_ids": [doc["id"]], "node_ids": []}
+            )
+            check(
+                "系统选择器缺失时返回网页选择标记",
+                result.get("picker_unavailable") is True
+                and result.get("ok") is False,
+                result,
+            )
+
+            target = work / "out"
+            target.mkdir()
+            result = app.export_to_directory(
+                {
+                    "doc_ids": [doc["id"]],
+                    "node_ids": [],
+                    "target": str(target),
+                }
+            )
+            check(
+                "网页目录选择可直接导出",
+                result.get("ok") is True and result.get("exported") == 1
+                and (target / "导出测试.txt").is_file(),
+                result,
+            )
+        finally:
+            server_module.subprocess.run = original_run
+            app.store.close()
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def run_fuzz_config_test(failures):
     """用独立服务验证 SERACH_METHOD=FUZZ 的配置解析与 API 行为。"""
     work = Path(tempfile.mkdtemp(prefix="docspirit-fuzz-test-"))
@@ -223,6 +281,7 @@ def run_fuzz_config_test(failures):
         "WATCH_DIRS = []\n"
         "SUPPORTED_EXTENSIONS = ['.txt']\n"
         "SERACH_METHOD = 'FUZZ'\n"
+        "WATCH_SCAN_INTERVAL_SECONDS = 7\n"
         "IMPORT_README_ON_FIRST_SETUP = False\n",
         encoding="utf-8",
     )
@@ -266,6 +325,11 @@ def run_fuzz_config_test(failures):
         )
         status, info = request(base, "GET", "/api/status")
         check("FUZZ 配置写入状态接口", info.get("search_method") == "FUZZ", info.get("search_method"))
+        check(
+            "监控扫描间隔从 config.py 读取",
+            info.get("scan_interval") == 7,
+            info.get("scan_interval"),
+        )
         status, result = request(
             base, "GET", "/api/search?q=" + urllib.parse.quote("建设方案") + "&limit=50"
         )
@@ -575,6 +639,28 @@ def main():
             b"function batchExport" in js and "导出到…".encode("utf-8") in js
             and b"function docMenuButton" in js and b"docMenuButton(result)" in js
             and b"batchExportBtn" in js and b"/api/export/directory" in js,
+        )
+        check(
+            "目录菜单包含导出入口",
+            b"function openNodeMenu" in js and b"runExport([], [node.id])" in js,
+        )
+        check(
+            "面包屑和工具栏固定、列表独立滚动",
+            b"overflow:hidden;padding:16px 24px 0;display:flex;flex-direction:column" in css
+            and b"gap:7px;flex:1;min-height:0;overflow:auto" in css,
+        )
+        check(
+            "导出使用网页内服务器目录选择器",
+            b"function chooseExportDirectory" in js and b"/api/export/browse" in js
+            and b"/api/export/directory" in js and b"dir-picker" in js
+            and b"showDirectoryPicker" not in js,
+        )
+        check(
+            "导出目录选择器为横向双栏布局",
+            b".modal-card.dir-picker-card" in css
+            and b"grid-template-columns:230px minmax(0,1fr)" in css
+            and b".dir-picker-side" in css and b".dir-picker-main" in css
+            and b"dir-picker-shortcut" in js,
         )
         webmail_js = (ROOT / "extension" / "webmail-content.js")
         webmail_source = webmail_js.read_text(encoding="utf-8") if webmail_js.is_file() else ""
@@ -930,6 +1016,48 @@ def main():
             "--no-open 模式不打开系统目录选择器",
             status == 400 and "no-open" in str(no_open_export),
             no_open_export,
+        )
+        status, browse_result = request(
+            base, "POST", "/api/export/browse", {"path": str(work)}
+        )
+        check(
+            "网页内目录浏览器列出子目录",
+            status == 200 and browse_result.get("path") == str(work)
+            and any(item.get("name") == "data" for item in browse_result.get("dirs", [])),
+            browse_result,
+        )
+        export_target = work / "export-out"
+        export_target.mkdir()
+        status, target_export = request(
+            base,
+            "POST",
+            "/api/export/directory",
+            {
+                "doc_ids": [doc1["doc"]["id"]],
+                "node_ids": [],
+                "target": str(export_target),
+            },
+        )
+        check(
+            "指定目标目录可直接导出",
+            status == 200 and target_export.get("exported") == 1
+            and (export_target / "2025年财务报告.txt").read_bytes() == finance_report,
+            target_export,
+        )
+        status, missing_target = request(
+            base,
+            "POST",
+            "/api/export/directory",
+            {
+                "doc_ids": [doc1["doc"]["id"]],
+                "node_ids": [],
+                "target": str(work / "does-not-exist"),
+            },
+        )
+        check(
+            "导出到不存在的目录返回 400",
+            status == 400 and "不存在" in str(missing_target),
+            missing_target,
         )
 
         # ---------------------------------------------------- 新建文档 / Markdown 预览
@@ -1773,6 +1901,7 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
 
     run_readme_import_test(failures)
+    run_export_picker_fallback_test(failures)
     run_fuzz_config_test(failures)
 
     print()

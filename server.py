@@ -47,7 +47,7 @@ from search import SearchEngine, normalize_search_method
 from store import IMAGE_EXTENSIONS, SourceChangedError, Store
 
 APP_NAME = "Doc Spirit"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.2.0"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
 
@@ -98,6 +98,10 @@ class ApiError(Exception):
     def __init__(self, message, code=400):
         super().__init__(message)
         self.code = code
+
+
+class DirectoryPickerUnavailable(Exception):
+    """系统目录选择器不可用；前端可改用网页内目录浏览。"""
 
 
 class UploadIncomplete(IOError):
@@ -1228,13 +1232,89 @@ class App:
         manifest = self.build_export_manifest(payload)
         if not manifest["files"]:
             raise ApiError("没有可导出的文档")
-        target = self._choose_directory()
+        target_value = str(payload.get("target") or "").strip()
+        if target_value:
+            target = self._validate_export_directory(target_value)
+        else:
+            try:
+                target = self._choose_directory()
+            except DirectoryPickerUnavailable as exc:
+                # 系统没有 zenity/kdialog，或当前会话没有桌面权限时，
+                # 返回给前端改用网页内的目录浏览器，不让导出直接失败。
+                return {
+                    "ok": False,
+                    "picker_unavailable": True,
+                    "error": str(exc),
+                }
         if not target:
             return {"ok": True, "canceled": True}
         result = export_manifest(self.store, manifest, target, self.provider, key)
         self.touch()
         result["ok"] = True
         return result
+
+    def list_export_directories(self, payload):
+        """网页内目录浏览器：只列目录，不暴露文件内容。"""
+        self._current_key()
+        raw = str(payload.get("path") or "").strip()
+        path = os.path.abspath(os.path.expanduser(raw or "~"))
+        if not os.path.isdir(path):
+            raise ApiError("目录不存在：%s" % path)
+        try:
+            entries = []
+            with os.scandir(path) as iterator:
+                for entry in iterator:
+                    if entry.name.startswith("."):
+                        continue
+                    try:
+                        if not entry.is_dir():
+                            continue
+                    except OSError:
+                        continue
+                    entries.append({"name": entry.name, "path": entry.path})
+        except PermissionError:
+            raise ApiError("没有权限读取目录：%s" % path)
+        except OSError as exc:
+            raise ApiError("无法读取目录：%s" % exc)
+        entries.sort(key=lambda item: item["name"].casefold())
+        parent = os.path.dirname(path)
+        if parent == path:
+            parent = None
+        shortcuts = []
+        seen = set()
+        for label, candidate in (
+            ("主目录", "~"),
+            ("桌面", "~/Desktop"),
+            ("桌面", "~/桌面"),
+            ("文档", "~/Documents"),
+            ("文档", "~/文档"),
+            ("下载", "~/Downloads"),
+            ("下载", "~/下载"),
+            ("根目录", "/"),
+        ):
+            shortcut = os.path.abspath(os.path.expanduser(candidate))
+            if shortcut in seen or not os.path.isdir(shortcut):
+                continue
+            seen.add(shortcut)
+            shortcuts.append({"label": label, "path": shortcut})
+        self.touch()
+        return {
+            "ok": True,
+            "path": path,
+            "parent": parent,
+            "dirs": entries,
+            "shortcuts": shortcuts,
+            "writable": os.access(path, os.W_OK | os.X_OK),
+        }
+
+    @staticmethod
+    def _validate_export_directory(value):
+        path = os.path.abspath(os.path.expanduser(str(value or "").strip()))
+        if not os.path.isdir(path):
+            raise ApiError("导出目录不存在：%s" % path)
+        if not os.access(path, os.W_OK | os.X_OK):
+            raise ApiError("没有写入权限：%s" % path)
+        return path
 
     def _choose_directory(self):
         if self.no_open:
@@ -1247,12 +1327,19 @@ class App:
                     ["osascript", "-e", script],
                     capture_output=True, text=True, timeout=600,
                 )
+            except FileNotFoundError as exc:
+                raise DirectoryPickerUnavailable(
+                    "当前系统无法打开目录选择器（osascript 不可用）。可以使用网页内目录选择。"
+                ) from exc
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise ApiError("无法打开目录选择器：%s" % exc)
             if proc.returncode != 0:
-                if "User canceled" in proc.stderr or proc.returncode == 1:
+                stderr = proc.stderr.strip()
+                if "User canceled" in stderr or "(-128)" in stderr or not stderr:
                     return None
-                raise ApiError("目录选择失败：%s" % proc.stderr.strip())
+                raise DirectoryPickerUnavailable(
+                    "无法打开系统目录选择器：%s。可以使用网页内目录选择。" % stderr
+                )
             return proc.stdout.strip() or None
         if os.name == "nt":
             script = (
@@ -1267,6 +1354,10 @@ class App:
                     ["powershell", "-NoProfile", "-STA", "-Command", script],
                     capture_output=True, text=True, timeout=600,
                 )
+            except FileNotFoundError as exc:
+                raise DirectoryPickerUnavailable(
+                    "当前系统无法打开目录选择器（powershell 不可用）。可以使用网页内目录选择。"
+                ) from exc
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise ApiError("无法打开目录选择器：%s" % exc)
             return proc.stdout.strip() or None
@@ -1297,7 +1388,43 @@ class App:
                 last_error = RuntimeError(proc.stderr.strip())
                 continue
             last_error = RuntimeError(proc.stderr.strip() or "目录选择失败")
-        raise ApiError("无法打开目录选择器：%s" % (last_error or "未找到 zenity / kdialog"))
+
+        # zenity / kdialog 都没有时，再尝试 Python 自带的 tkinter 目录对话框。
+        # 它同样需要 DISPLAY / WAYLAND_DISPLAY，但不需要额外安装 Qt/GTK 工具。
+        tk_path, tk_available = self._choose_directory_tk(prompt)
+        if tk_available:
+            return tk_path
+
+        if isinstance(last_error, FileNotFoundError):
+            detail = "当前系统没有安装 zenity / kdialog，且 tkinter 不可用"
+        else:
+            detail = "无法打开系统目录选择器"
+            if last_error and str(last_error).strip():
+                detail += "：" + str(last_error).strip()
+        raise DirectoryPickerUnavailable(detail + "。可以使用网页内目录选择。")
+
+    @staticmethod
+    def _choose_directory_tk(prompt):
+        """尝试使用 tkinter 目录对话框；返回 (路径或None, 是否可用)。"""
+        script = (
+            "import tkinter as tk\n"
+            "from tkinter import filedialog\n"
+            "root = tk.Tk()\n"
+            "root.withdraw()\n"
+            "path = filedialog.askdirectory(title=%r)\n"
+            "print(path or '')\n"
+            "root.destroy()\n" % prompt
+        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", script],
+                capture_output=True, text=True, timeout=600,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None, False
+        if proc.returncode != 0:
+            return None, False
+        return proc.stdout.strip() or None, True
 
 
     @staticmethod
@@ -1449,7 +1576,7 @@ def _static_path(url_path):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "DocSpirit/1.0.0"
+    server_version = "DocSpirit/1.2.0"
 
     def log_message(self, fmt, *args):
         if args and str(args[0]).startswith(("4", "5")):
@@ -1657,6 +1784,11 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/export/manifest":
             payload = self._read_json()
             self._json(200, app.build_export_manifest(payload))
+            return
+
+        if method == "POST" and path == "/api/export/browse":
+            payload = self._read_json()
+            self._json(200, app.list_export_directories(payload))
             return
 
         if method == "POST" and path == "/api/export/directory":
@@ -1933,7 +2065,7 @@ def main(argv=None):
         default="auto",
         help="auto=自动检测 FTS5 trigram，不支持时回退 LIKE；like=强制 LIKE 检索",
     )
-    parser.add_argument("--scan-interval", type=int, default=30, help="监控目录扫描间隔秒数，默认 30")
+    parser.add_argument("--scan-interval", type=int, default=None, help="监控目录扫描间隔秒数；默认读取 config.py，未配置时为 5")
     parser.add_argument("--max-upload-mb", type=int, default=2048, help="单文件上传上限 MB，默认 2048")
     parser.add_argument(
         "--config",
@@ -1953,6 +2085,7 @@ def main(argv=None):
     edit_min_session = 15.0
     edit_unobserved_timeout = 600.0
     import_readme = True
+    scan_interval = 5
     if config_loaded:
         try:
             config_namespace = runpy.run_path(config_path)
@@ -1983,18 +2116,24 @@ def main(argv=None):
             except (TypeError, ValueError):
                 edit_unobserved_timeout = 600.0
             import_readme = bool(config_namespace.get("IMPORT_README_ON_FIRST_SETUP", True))
+            try:
+                scan_interval = max(5, int(config_namespace.get("WATCH_SCAN_INTERVAL_SECONDS", 5)))
+            except (TypeError, ValueError):
+                scan_interval = 5
         except Exception as exc:
             sys.stderr.write("配置文件加载失败：%s\n%s\n" % (config_path, exc))
             return 2
     else:
         sys.stderr.write("配置文件不存在，保留数据库中的监控目录配置：%s\n" % config_path)
 
+    if args.scan_interval is not None:
+        scan_interval = args.scan_interval
     app = App(
         args.data_dir,
         timeout=args.timeout,
         no_open=args.no_open,
         search_mode=args.search_mode,
-        scan_interval=args.scan_interval,
+        scan_interval=scan_interval,
         max_upload_mb=args.max_upload_mb,
         watch_dirs=watch_dirs,
         document_extensions=document_extensions,

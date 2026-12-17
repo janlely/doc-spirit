@@ -56,6 +56,7 @@ REQUIRED_FILES = [
     "extension/webmail-content.js",
     "extension/webmail-main.js",
     "extension/options.html",
+    "scripts/desktop-check.sh",
 ]
 LOCAL_MODULES = ["cipher", "exporter", "mathrender", "newdoc", "preview", "search", "store", "server"]
 STDLIB_MODULES = [

@@ -18,7 +18,7 @@ for item in cipher.py exporter.py mathrender.py newdoc.py preview.py search.py s
     cp -R "$ROOT/$item" "$DEST/"
 done
 mkdir -p "$DEST/scripts"
-cp "$ROOT/scripts/check_kylin.sh" "$ROOT/scripts/doc-spirit.service" "$DEST/scripts/"
+cp "$ROOT/scripts/check_kylin.sh" "$ROOT/scripts/desktop-check.sh" "$ROOT/scripts/doc-spirit.service" "$DEST/scripts/"
 find "$DEST" -type d -name '__pycache__' -prune -exec rm -rf {} +
 find "$DEST" -type f \( -name '*.pyc' -o -name '.DS_Store' \) -delete
 tar -czf "$ARCHIVE" -C "$STAGE" "$NAME"

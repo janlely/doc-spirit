@@ -415,7 +415,7 @@ $('#lockBtn').addEventListener('click', async () => {
 let modalState = { onClose: null, closable: true };
 
 function openModal(opts) {
-  const { title = '', body = '', footer = [], wide = false, xwide = false, closable = true, onClose = null } = opts;
+  const { title = '', body = '', footer = [], wide = false, xwide = false, closable = true, onClose = null, cardClass = '' } = opts;
   $('#modalTitle').textContent = title;
   const bodyEl = $('#modalBody');
   bodyEl.innerHTML = '';
@@ -444,6 +444,8 @@ function openModal(opts) {
   }
   $('#modalCard').classList.toggle('wide', !!wide);
   $('#modalCard').classList.toggle('xwide', !!xwide);
+  $('#modalCard').classList.remove('dir-picker-card');
+  if (cardClass) $('#modalCard').classList.add(cardClass);
   $('#modal').classList.remove('hidden');
   $('#modalClose').classList.toggle('hidden', !closable);
   modalState = { onClose, closable };
@@ -1195,16 +1197,191 @@ async function runExport(docIds, nodeIds) {
   };
   setExportStatus('请选择导出目录…', 'active');
   try {
-    const result = await api('/api/export/directory', { method: 'POST', body });
-    if (result.canceled) {
+    const target = await chooseExportDirectory();
+    if (!target) {
       clearExportStatus();
       return;
     }
+    setExportStatus('正在导出…', 'active');
+    const result = await api('/api/export/directory', {
+      method: 'POST',
+      body: Object.assign({}, body, { target }),
+    });
     reportExportResult(result.exported || 0, result.errors || []);
   } catch (err) {
     setExportStatus('导出失败：' + err.message, 'error');
   }
 }
+
+function chooseExportDirectory() {
+  return new Promise((resolve) => {
+    let settled = false;
+    let currentPath = '';
+    let writable = false;
+    let loadSeq = 0;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const body = document.createElement('div');
+    body.className = 'dir-picker';
+    body.innerHTML = [
+      '<aside class="dir-picker-side">',
+      '  <div class="dir-picker-side-title">快捷位置</div>',
+      '  <div class="dir-picker-shortcuts" id="exportDirShortcuts"></div>',
+      '  <div class="dir-picker-side-title">操作</div>',
+      '  <button id="exportDirUp" class="ghost dir-picker-up" type="button">↑ 上一级</button>',
+      '  <div class="dir-picker-side-note">只能选择服务器上已有的目录。需要新目录时，请先在服务器的文件管理器中创建。</div>',
+      '</aside>',
+      '<section class="dir-picker-main">',
+      '  <div class="dir-picker-pathbar">',
+      '    <div class="dir-picker-path-label">当前位置</div>',
+      '    <div class="dir-picker-current" id="exportDirPath">正在读取…</div>',
+      '  </div>',
+      '  <div class="dir-picker-list" id="exportDirList"></div>',
+      '  <div class="form-error" id="exportDirError"></div>',
+      '  <div class="form-hint" id="exportDirHint">单击文件夹进入，选择好后点击“导出到此目录”。</div>',
+      '</section>',
+    ].join('');
+
+    const pathEl = body.querySelector('#exportDirPath');
+    const shortcutsEl = body.querySelector('#exportDirShortcuts');
+    const upBtn = body.querySelector('#exportDirUp');
+    const listEl = body.querySelector('#exportDirList');
+    const errorEl = body.querySelector('#exportDirError');
+    const hintEl = body.querySelector('#exportDirHint');
+
+    const modal = openModal({
+      title: '选择导出目录',
+      body,
+      cardClass: 'dir-picker-card',
+      footer: [
+        {
+          label: '取消',
+          kind: 'ghost',
+          onClick: () => {
+            done(null);
+            return true;
+          },
+        },
+        {
+          label: '导出到此目录',
+          kind: 'primary',
+          onClick: () => {
+            if (!currentPath || !writable) return false;
+            done(currentPath);
+            return true;
+          },
+        },
+      ],
+      onClose: () => done(null),
+    });
+    const chooseBtn = modal.footer.querySelector('button.primary');
+    chooseBtn.disabled = true;
+    upBtn.disabled = true;
+
+    function folderIcon() {
+      const icon = document.createElement('span');
+      icon.className = 'dir-picker-icon';
+      return icon;
+    }
+
+    function renderEmpty(text) {
+      listEl.innerHTML = '';
+      const empty = document.createElement('div');
+      empty.className = 'dir-picker-empty';
+      empty.append(folderIcon());
+      const label = document.createElement('span');
+      label.textContent = text;
+      empty.appendChild(label);
+      listEl.appendChild(empty);
+    }
+
+    async function load(path) {
+      const seq = ++loadSeq;
+      errorEl.textContent = '';
+      hintEl.classList.remove('warn');
+      listEl.innerHTML = '';
+      const loading = document.createElement('div');
+      loading.className = 'dir-picker-empty';
+      loading.textContent = '正在读取…';
+      listEl.appendChild(loading);
+      try {
+        const data = await api('/api/export/browse', {
+          method: 'POST',
+          body: { path: path || '' },
+        });
+        if (seq !== loadSeq) return;
+        currentPath = data.path || '';
+        writable = Boolean(data.writable);
+        pathEl.textContent = currentPath || '—';
+        pathEl.title = currentPath || '';
+        chooseBtn.disabled = !currentPath || !writable;
+        hintEl.textContent = writable
+          ? '单击文件夹进入，选择好后点击右下角“导出到此目录”。'
+          : '当前目录不可写，请选择其他目录。';
+        hintEl.classList.toggle('warn', !writable);
+
+        shortcutsEl.innerHTML = '';
+        for (const item of data.shortcuts || []) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'dir-picker-shortcut';
+          button.title = item.path;
+          const label = document.createElement('span');
+          label.className = 'dir-picker-name';
+          label.textContent = item.label;
+          button.append(folderIcon(), label);
+          button.addEventListener('click', () => load(item.path));
+          shortcutsEl.appendChild(button);
+        }
+
+        upBtn.disabled = !data.parent;
+        upBtn.onclick = () => {
+          if (data.parent) load(data.parent);
+        };
+
+        const dirs = data.dirs || [];
+        if (!dirs.length) {
+          renderEmpty('这个目录下没有子文件夹');
+        } else {
+          listEl.innerHTML = '';
+          for (const item of dirs) {
+            const row = document.createElement('button');
+            row.type = 'button';
+            row.className = 'dir-picker-item';
+            row.title = item.path;
+            const name = document.createElement('span');
+            name.className = 'dir-picker-name';
+            name.textContent = item.name;
+            const chevron = document.createElement('span');
+            chevron.className = 'dir-picker-chevron';
+            chevron.textContent = '›';
+            row.append(folderIcon(), name, chevron);
+            row.addEventListener('click', () => load(item.path));
+            listEl.appendChild(row);
+          }
+        }
+      } catch (err) {
+        if (seq !== loadSeq) return;
+        currentPath = '';
+        writable = false;
+        chooseBtn.disabled = true;
+        upBtn.disabled = true;
+        shortcutsEl.innerHTML = '';
+        pathEl.textContent = '—';
+        pathEl.title = '';
+        listEl.innerHTML = '';
+        errorEl.textContent = err.message;
+      }
+    }
+
+    load('');
+  });
+}
+
 
 async function exportDoc(doc) {
   await runExport([doc.id], []);
@@ -1574,6 +1751,7 @@ function openNodeMenu(node, event) {
     items.push({ sep: true });
     items.push({ label: '重命名', action: () => renameNode(node.id, node.name) });
     items.push({ label: '移动到…', action: () => moveNode(node.id) });
+    items.push({ label: '导出到…', action: () => runExport([], [node.id]) });
     items.push({ sep: true });
     items.push({ label: '删除文件夹', danger: true, action: () => deleteNode(node.id) });
   }
