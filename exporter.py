@@ -4,7 +4,9 @@
 import os
 import re
 import shutil
+import tempfile
 import uuid
+import zipfile
 
 MAX_EXPORT_FILES = 5000
 
@@ -199,3 +201,39 @@ def export_manifest(store, manifest, target_dir, provider, key):
         "errors": errors,
         "target": target,
     }
+
+
+def build_zip(store, manifest, dest_path, provider, key):
+    """把清单中的文档解密打包为 zip，保留清单里的相对目录。"""
+    files = manifest.get("files", [])
+    if not files:
+        raise ValueError("没有可打包的文档")
+    temp_dir = tempfile.mkdtemp(prefix="docspirit-zip-src-")
+    try:
+        written = 0
+        with zipfile.ZipFile(dest_path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for index, item in enumerate(files):
+                row = store.get_doc(item["doc_id"])
+                if not row:
+                    raise ValueError(item["name"] + "：文档已被删除")
+                source = os.path.join(store.vault, row["vault_name"])
+                if not os.path.isfile(source):
+                    raise ValueError(item["name"] + "：文档文件缺失")
+                parts = [safe_export_part(part) for part in item.get("path") or [row["name"]]]
+                arcname = "/".join(parts)
+                if store.is_plain_image(row["ext"]):
+                    archive.write(source, arcname)
+                else:
+                    temp_path = os.path.join(temp_dir, str(index))
+                    provider.decrypt_stream(source, temp_path, key)
+                    try:
+                        archive.write(temp_path, arcname)
+                    finally:
+                        try:
+                            os.remove(temp_path)
+                        except OSError:
+                            pass
+                written += 1
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    return {"file_count": written}

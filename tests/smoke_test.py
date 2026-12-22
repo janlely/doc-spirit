@@ -12,9 +12,11 @@
 import binascii
 import glob
 import hashlib
+import io
 import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -272,6 +274,98 @@ def run_export_picker_fallback_test(failures):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def run_temp_cleanup_test(failures):
+    """验证定时清理：清理遗留明文目录，跳过会话中、打开中和新目录。"""
+    def check(name, condition, detail=""):
+        print(("PASS  " if condition else "FAIL  ") + name + (("  " + str(detail)) if detail else ""))
+        if not condition:
+            failures.append(name)
+
+    work = Path(tempfile.mkdtemp(prefix="docspirit-temp-clean-test-"))
+    created = []
+    handles = []
+    app = None
+    try:
+        from server import App
+
+        app = App(
+            str(work / "data"),
+            trash_dir=str(work / "trash"),
+            no_open=True,
+            import_readme=False,
+        )
+        app.setup("clean-test")
+
+        def make_stale(prefix):
+            path = Path(tempfile.mkdtemp(prefix=prefix))
+            created.append(path)
+            (path / "secret.txt").write_text("plain\n", encoding="utf-8")
+            old = time.time() - 3600
+            os.utime(path, (old, old))
+            return path
+
+        stale_dirs = [
+            make_stale("docspirit-"),
+            make_stale("docspirit-export-"),
+            make_stale("docspirit-zip-"),
+            make_stale("docspirit-zip-src-"),
+        ]
+        unrelated = make_stale("docspirit-test-")
+        recent = Path(tempfile.mkdtemp(prefix="docspirit-export-"))
+        created.append(recent)
+        (recent / "new.txt").write_text("new\n", encoding="utf-8")
+
+        doc = app.create_doc(None, "清理测试.txt")
+        opened = app.open_doc(doc["id"])
+        session_path = Path(opened["temp"])
+        old = time.time() - 3600
+        os.utime(session_path.parent, (old, old))
+
+        busy_dir = make_stale("docspirit-export-")
+        busy_file = busy_dir / "secret.txt"
+        handles.append(open(busy_file, "rb"))
+
+        removed = app.cleanup_stale_temp()
+        check(
+            "定时清理删除遗留明文临时目录",
+            removed >= 4 and all(not path.exists() for path in stale_dirs),
+            (removed, [str(path) for path in stale_dirs if path.exists()]),
+        )
+        check(
+            "定时清理跳过正在编辑会话目录",
+            session_path.is_file() and session_path.parent.exists(),
+            str(session_path),
+        )
+        check(
+            "定时清理跳过仍被打开的文件",
+            busy_file.exists(),
+            str(busy_file),
+        )
+        check(
+            "定时清理跳过新建目录和无关目录",
+            recent.exists() and unrelated.exists(),
+            (recent.exists(), unrelated.exists()),
+        )
+        app.finish_edit_session(opened["edit_id"])
+        check("清理测试会话正常关闭", not session_path.parent.exists())
+    except Exception as exc:
+        check("定时清理临时文件测试执行", False, exc)
+    finally:
+        for handle in handles:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        if app is not None:
+            try:
+                app.store.close()
+            except Exception:
+                pass
+        for path in created:
+            shutil.rmtree(path, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def run_fuzz_config_test(failures):
     """用独立服务验证 SERACH_METHOD=FUZZ 的配置解析与 API 行为。"""
     work = Path(tempfile.mkdtemp(prefix="docspirit-fuzz-test-"))
@@ -282,6 +376,7 @@ def run_fuzz_config_test(failures):
         "SUPPORTED_EXTENSIONS = ['.txt']\n"
         "SERACH_METHOD = 'FUZZ'\n"
         "WATCH_SCAN_INTERVAL_SECONDS = 7\n"
+        "TEMP_CLEAN_INTERVAL_SECONDS = 45\n"
         "IMPORT_README_ON_FIRST_SETUP = False\n",
         encoding="utf-8",
     )
@@ -329,6 +424,11 @@ def run_fuzz_config_test(failures):
             "监控扫描间隔从 config.py 读取",
             info.get("scan_interval") == 7,
             info.get("scan_interval"),
+        )
+        check(
+            "临时清理间隔从 config.py 读取",
+            info.get("temp_clean_interval") == 45,
+            info.get("temp_clean_interval"),
         )
         status, result = request(
             base, "GET", "/api/search?q=" + urllib.parse.quote("建设方案") + "&limit=50"
@@ -756,6 +856,14 @@ def main():
             and webmail_source.count("compose.el.click()") == 1
             and "markPendingHandled(pending)" in webmail_source,
         )
+        background_js = (ROOT / "extension" / "background.js")
+        background_source = background_js.read_text(encoding="utf-8") if background_js.is_file() else ""
+        check(
+            "批量操作提供压缩后以邮件发送入口",
+            b"batchZipEmailBtn" in js and "压缩后以邮件发送".encode("utf-8") in js
+            and b"function batchEmailZip" in js
+            and "/api/export/zip" in background_source and "zipName" in background_source,
+        )
         status, _ = request(base, "GET", "/../server.py")
         check("路径穿越被拒绝", status == 404)
 
@@ -783,6 +891,11 @@ def main():
             "状态接口返回页面轮询间隔",
             info.get("status_poll_interval") == 4,
             info.get("status_poll_interval"),
+        )
+        check(
+            "状态接口返回临时清理间隔",
+            info.get("temp_clean_interval") == 300,
+            info.get("temp_clean_interval"),
         )
 
         # ---------------------------------------------------- 层级
@@ -1074,6 +1187,72 @@ def main():
             "图片导出返回明文原始字节",
             status == 200 and image_export == png_bytes,
             (status, len(image_export)),
+        )
+        status, zip_raw = request(
+            base,
+            "POST",
+            "/api/export/zip",
+            {"doc_ids": [doc1["doc"]["id"]], "node_ids": [], "name": "发送附件"},
+        )
+        zip_names = []
+        zip_values = {}
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_raw)) as archive:
+                zip_names = archive.namelist()
+                zip_values = {name: archive.read(name) for name in zip_names}
+        except Exception:
+            pass
+        check(
+            "按文件名打包 zip 压缩包",
+            status == 200 and zip_names == ["2025年财务报告.txt"]
+            and zip_values.get("2025年财务报告.txt") == finance_report,
+            (status, zip_names),
+        )
+        status, folder_zip_raw = request(
+            base,
+            "POST",
+            "/api/export/zip",
+            {"doc_ids": [], "node_ids": [finance_id], "name": "财务资料.zip"},
+        )
+        folder_zip_names = []
+        try:
+            with zipfile.ZipFile(io.BytesIO(folder_zip_raw)) as archive:
+                folder_zip_names = archive.namelist()
+        except Exception:
+            pass
+        check(
+            "打包选中文件夹保留目录层级",
+            status == 200 and folder_zip_names
+            and all(name.startswith("财务/") for name in folder_zip_names),
+            (status, folder_zip_names),
+        )
+        status, empty_zip = request(
+            base,
+            "POST",
+            "/api/export/zip",
+            {"doc_ids": [], "node_ids": [], "name": "空.zip"},
+        )
+        check("空选择打包返回 400", status == 400 and "error" in empty_zip, empty_zip)
+        temp_root = Path(tempfile.gettempdir())
+        temp_prefixes = ("docspirit-zip-", "docspirit-zip-src-", "docspirit-export-")
+        def snapshot_mail_temp():
+            names = set()
+            for prefix in temp_prefixes:
+                names.update(p.name for p in temp_root.glob(prefix + "*"))
+            return names
+        before_mail_temp = snapshot_mail_temp()
+        status, _ = request(
+            base,
+            "POST",
+            "/api/export/zip",
+            {"doc_ids": [doc1["doc"]["id"]], "node_ids": [], "name": "清理检查.zip"},
+        )
+        status2, _ = request(base, "GET", "/api/docs/%d/export" % doc1["doc"]["id"])
+        after_mail_temp = snapshot_mail_temp()
+        check(
+            "邮件附件读取完成后临时文件已清理",
+            status == 200 and status2 == 200 and after_mail_temp == before_mail_temp,
+            (after_mail_temp - before_mail_temp),
         )
         status, empty_manifest = request(
             base, "POST", "/api/export/manifest", {"doc_ids": [], "node_ids": []}
@@ -2018,6 +2197,26 @@ def main():
         status, result = search("财务报告")
         check("解锁后搜索恢复", status == 200 and len(result["results"]) >= 1)
 
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        check(
+            "服务日志记录启动与关键操作",
+            all(
+                tag in log_text
+                for tag in (
+                    "服务启动",
+                    "[docspirit.auth]",
+                    "[docspirit.doc]",
+                    "[docspirit.edit]",
+                    "[docspirit.export]",
+                    "[docspirit.http]",
+                )
+            ),
+        )
+        check(
+            "服务日志带时间戳与级别",
+            bool(re.search(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} INFO \[docspirit\.app\]", log_text, re.M)),
+        )
+
     finally:
         proc.terminate()
         try:
@@ -2029,6 +2228,7 @@ def main():
 
     run_readme_import_test(failures)
     run_export_picker_fallback_test(failures)
+    run_temp_cleanup_test(failures)
     run_fuzz_config_test(failures)
 
     print()

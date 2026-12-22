@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import io
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -36,7 +37,7 @@ except ImportError:  # Python 3.6
         allow_reuse_address = True
 
 from cipher import CipherError, VERIFY_TOKEN, default_provider, get_provider
-from exporter import build_manifest, export_manifest
+from exporter import build_manifest, build_zip, export_manifest
 from newdoc import is_creatable_extension, new_document_bytes
 from preview import (
     PreviewError, render_docx, render_markdown, render_pptx, render_text,
@@ -50,6 +51,40 @@ APP_NAME = "Doc Spirit"
 APP_VERSION = "1.4.1"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_ROOT = os.path.join(BASE_DIR, "web")
+
+LOG_FORMAT = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
+LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+
+
+def configure_logging(level="INFO"):
+    """配置服务日志：统一输出到 stderr，由 systemd / 终端负责落盘。"""
+    root = logging.getLogger("docspirit")
+    if not root.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter(LOG_FORMAT, LOG_DATEFMT))
+        root.addHandler(handler)
+    if isinstance(level, str):
+        resolved = logging.getLevelName(level.upper())
+        level = resolved if isinstance(resolved, int) else logging.INFO
+    root.setLevel(level)
+    root.propagate = False
+    return root
+
+
+def _logger(name):
+    return logging.getLogger("docspirit." + name)
+
+
+configure_logging()
+_log_app = _logger("app")
+_log_auth = _logger("auth")
+_log_http = _logger("http")
+_log_doc = _logger("doc")
+_log_edit = _logger("edit")
+_log_export = _logger("export")
+_log_watch = _logger("watch")
+_log_job = _logger("job")
+_log_temp = _logger("temp-clean")
 
 API_NODE = re.compile(r"^/api/nodes/(\d+)$")
 API_DOC = re.compile(r"^/api/docs/(\d+)$")
@@ -78,6 +113,13 @@ PPTX_PREVIEW_EXTENSIONS = (
 CLIENT_PREVIEW_EXTENSIONS = (
     DOCX_PREVIEW_EXTENSIONS + XLSX_PREVIEW_EXTENSIONS + PPTX_PREVIEW_EXTENSIONS
 )
+
+# 定时清理临时目录时只匹配本服务创建的目录名（前缀 + tempfile 的 8 位随机后缀）。
+STALE_TEMP_DIR_NAME = re.compile(
+    r"^docspirit-(?:export-|zip-src-|zip-)?[A-Za-z0-9_]{8}$"
+)
+# 新建不久的临时目录先跳过，避免与正在进行的解密/打包请求竞争。
+TEMP_CLEAN_GRACE_SECONDS = 30.0
 
 IMAGE_MIME_MAP = {
     ".jpg": "image/jpeg",
@@ -175,7 +217,7 @@ class App:
                  search_method="RECALL_SORT",
                  edit_close_grace=4.0, edit_min_session=15.0,
                  edit_unobserved_timeout=600.0, import_readme=True,
-                 status_poll_interval=3.0):
+                 status_poll_interval=3.0, temp_clean_interval=300):
         self.store = Store(
             data_dir,
             search_mode=search_mode,
@@ -203,6 +245,9 @@ class App:
         self.edit_min_session = max(0.0, float(edit_min_session))
         self.edit_unobserved_timeout = max(0.0, float(edit_unobserved_timeout))
         self.status_poll_interval = max(1.0, float(status_poll_interval))
+        self.temp_clean_interval = max(5, int(temp_clean_interval))
+        self.protected_temp_dirs = set()
+        self.protected_temp_lock = threading.Lock()
         self.import_readme = bool(import_readme)
         self.jobs = {}
         self.jobs_lock = threading.Lock()
@@ -231,6 +276,7 @@ class App:
                 self.key = None
                 expired = True
         if expired:
+            _log_auth.info("闲置超过 %d 秒，文档库已自动锁定", self.timeout)
             self.cleanup_temp()
 
     def is_unlocked(self):
@@ -254,6 +300,10 @@ class App:
             edit_errors = sum(
                 1 for session in self.edit_sessions.values() if session.get("status") == "error"
             )
+            readonly_edits = sum(
+                1 for session in self.edit_sessions.values() if session.get("no_writeback")
+            )
+        active_edits = max(0, active_edits - readonly_edits)
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
@@ -271,6 +321,7 @@ class App:
             "timeout": self.timeout,
             "scan_interval": self.scan_interval,
             "status_poll_interval": self.status_poll_interval,
+            "temp_clean_interval": self.temp_clean_interval,
             "active_jobs": active_jobs,
             "active_uploads": active_uploads,
             "active_edits": active_edits,
@@ -292,6 +343,7 @@ class App:
         self.verifier = verifier
         result = self._unlock_with_key(key)
         self._import_readme_on_first_setup(key)
+        _log_auth.info("文档库已初始化：%s", self.store.data_dir)
         return result
 
     def _import_readme_on_first_setup(self, key):
@@ -318,7 +370,7 @@ class App:
                     io.BytesIO(data), "README.md", 0, "", self.provider, key
                 )
         except Exception as exc:
-            sys.stderr.write("[setup] 无法导入 README.md：%s\n" % exc)
+            _log_auth.warning("无法导入 README.md：%s", exc)
 
     def unlock(self, password):
         if not self.verifier:
@@ -330,6 +382,7 @@ class App:
             if self.provider.decrypt_bytes(bytes.fromhex(self.verifier), key) != VERIFY_TOKEN:
                 raise CipherError("密码错误")
         except (CipherError, ValueError):
+            _log_auth.warning("解锁失败：主密码错误")
             raise ApiError("密码错误", 401)
         return self._unlock_with_key(key)
 
@@ -337,6 +390,7 @@ class App:
         with self.state_lock:
             self.key = key
             self.last_active = time.time()
+        _log_auth.info("文档库已解锁")
         return {"ok": True, "locked": False}
 
     def lock(self):
@@ -345,14 +399,101 @@ class App:
         with self.state_lock:
             self.key = None
         self.cleanup_temp()
+        _log_auth.info("文档库已手动锁定")
         return {"ok": True, "locked": True}
 
     def cleanup_temp(self):
         """结束所有编辑会话；正常流程应在编辑器关闭后自动完成。"""
         with self.edit_lock:
             sessions = list(self.edit_sessions.values())
+        if sessions:
+            _log_edit.info("正在结束 %d 个打开/编辑会话", len(sessions))
         for session in sessions:
             self._finalize_edit_session(session, manual=True)
+
+    def _protect_temp_dir(self, path):
+        if not path:
+            return
+        with self.protected_temp_lock:
+            self.protected_temp_dirs.add(os.path.realpath(path))
+
+    def _release_temp_dir(self, path):
+        if not path:
+            return
+        with self.protected_temp_lock:
+            self.protected_temp_dirs.discard(os.path.realpath(path))
+
+    def _discard_temp_dir(self, path):
+        self._release_temp_dir(path)
+        if path:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def _temp_dir_in_use(self, temp_dir):
+        """目录被任意进程打开、或存在编辑器锁文件时视为正在使用。"""
+        try:
+            entries = os.listdir(temp_dir)
+        except OSError:
+            return False
+        for entry in entries:
+            lower = entry.lower()
+            if (
+                lower.startswith(".~lock.")
+                or lower.startswith("~$")
+                or lower.endswith((".swp", ".swo", ".swx", ".lock"))
+            ):
+                return True
+        if self._path_in_use(temp_dir):
+            return True
+        for dirpath, _dirnames, filenames in os.walk(temp_dir):
+            for name in filenames:
+                if self._path_in_use(os.path.join(dirpath, name)):
+                    return True
+        return False
+
+    def cleanup_stale_temp(self):
+        """清理系统临时目录里遗留的明文临时目录。
+
+        跳过正在编辑/等待回写的会话目录、仍在处理的导出/打包目录，以及
+        仍被任何进程打开（或存在编辑器锁文件）的目录。
+        """
+        protected = set()
+        with self.edit_lock:
+            for session in self.edit_sessions.values():
+                temp_dir = session.get("temp_dir")
+                if temp_dir:
+                    protected.add(os.path.realpath(temp_dir))
+        with self.protected_temp_lock:
+            protected.update(self.protected_temp_dirs)
+        try:
+            entries = list(os.scandir(tempfile.gettempdir()))
+        except OSError:
+            return 0
+        now = time.time()
+        removed = 0
+        for entry in entries:
+            if not STALE_TEMP_DIR_NAME.match(entry.name):
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                stat = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if now - stat.st_mtime < TEMP_CLEAN_GRACE_SECONDS:
+                continue
+            path = os.path.realpath(entry.path)
+            if path in protected or self._temp_dir_in_use(path):
+                continue
+            try:
+                shutil.rmtree(path)
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                _log_temp.warning("清理失败 %s：%s", path, exc)
+        if removed:
+            _log_temp.info("定时清理临时文件：删除 %d 个遗留目录", removed)
+        return removed
 
     def _current_key(self):
         with self.state_lock:
@@ -364,42 +505,58 @@ class App:
     # ------------------------------------------------------------ 节点 / 文档
     def create_node(self, parent_id, name):
         result = self.store.create_node(parent_id, name)
+        _log_doc.info(
+            "创建文件夹 #%s：%s（父层级 %s）",
+            result.get("id"),
+            result.get("name"),
+            parent_id if parent_id else "根",
+        )
         self.touch()
         return result
 
     def update_node(self, node_id, payload):
         result = None
+        actions = []
         if "name" in payload:
             result = self.store.rename_node(node_id, str(payload.get("name") or ""))
+            actions.append("重命名")
         if "parent_id" in payload:
             parent_id = payload.get("parent_id")
             parent_id = int(parent_id) if parent_id not in (None, 0, "0") else None
             result = self.store.move_node(node_id, parent_id)
+            actions.append("移动")
         if result is None:
             raise ApiError("没有可更新的字段")
+        _log_doc.info("更新文件夹 #%s（%s）：%s", node_id, "、".join(actions), result.get("name", ""))
         self.touch()
         return result
 
     def delete_node(self, node_id):
         result = self.store.delete_node(node_id)
+        _log_doc.info("删除文件夹 #%s：%s", node_id, result)
         self.touch()
         return result
 
     def update_doc(self, doc_id, payload):
         result = None
+        actions = []
         if "name" in payload:
             result = self.store.rename_doc(doc_id, str(payload.get("name") or ""))
+            actions.append("重命名")
         if "node_id" in payload:
             node_id = payload.get("node_id")
             node_id = int(node_id) if node_id not in (None, 0, "0") else None
             result = self.store.move_doc(doc_id, node_id)
+            actions.append("移动")
         if result is None:
             raise ApiError("没有可更新的字段")
+        _log_doc.info("更新文档 #%s（%s）：%s", doc_id, "、".join(actions), result.get("name", ""))
         self.touch()
         return result
 
     def delete_doc(self, doc_id):
         result = self.store.delete_doc(doc_id)
+        _log_doc.info("删除文档 #%s", doc_id)
         self.touch()
         return result
 
@@ -424,6 +581,7 @@ class App:
             )
         except ValueError as exc:
             raise ApiError(str(exc))
+        _log_doc.info("新建文档 #%s：%s（层级 %s）", doc.get("id"), doc.get("name"), node_id if node_id else "根")
         self.touch()
         return doc
 
@@ -435,9 +593,20 @@ class App:
             doc = self.store.import_upload(
                 reader, name, node_id, rel_path, self.provider, key, expected_size
             )
+        except Exception as exc:
+            _log_doc.warning("上传文档失败：%s（%s 字节）：%s", name, expected_size, exc)
+            raise
         finally:
             with self.state_lock:
                 self.active_uploads -= 1
+        _log_doc.info(
+            "上传文档 #%s：%s（%s 字节，层级 %s%s）",
+            doc.get("id"),
+            doc.get("name"),
+            doc.get("size", expected_size),
+            node_id if node_id else "根",
+            ("，相对路径 %s" % rel_path) if rel_path else "",
+        )
         self.touch()
         return doc
 
@@ -460,6 +629,12 @@ class App:
                 self.active_uploads -= 1
         asset["url"] = "/api/assets/" + asset["sha256"]
         asset["name"] = os.path.basename(name or "") or ("image" + asset["ext"])
+        _log_doc.info(
+            "上传图片资源：%s（%s 字节，sha256=%s…）",
+            asset["name"],
+            expected_size,
+            asset["sha256"][:12],
+        )
         self.touch()
         return {"ok": True, "asset": asset}
 
@@ -518,7 +693,9 @@ class App:
                 launched = False
             self.touch()
             if not launched:
+                _log_edit.warning("打开图片失败，未能调起系统默认程序：%s", safe_name)
                 raise ApiError("未能调起系统默认程序")
+            _log_edit.info("只读打开图片：%s", safe_name)
             return {
                 "ok": True,
                 "name": safe_name,
@@ -542,6 +719,12 @@ class App:
                     launched = True
                 except Exception:
                     launched = False
+            _log_edit.info(
+                "复用打开的编辑会话：%s（session=%s，状态=%s）",
+                existing["name"],
+                existing["id"][:8],
+                existing["status"],
+            )
             self.touch()
             return {
                 "ok": True,
@@ -551,6 +734,7 @@ class App:
                 "edit_id": existing["id"],
                 "edit_status": existing["status"],
                 "edit_error": existing.get("error"),
+                "no_writeback": bool(existing.get("no_writeback")),
             }
 
         with self.state_lock:
@@ -559,9 +743,11 @@ class App:
             key = self.key
             self.active_edits += 1
 
+        is_pdf = (row["ext"] or "").lower() == ".pdf"
         temp_dir = None
         try:
             temp_dir = tempfile.mkdtemp(prefix="docspirit-")
+            self._protect_temp_dir(temp_dir)
             try:
                 os.chmod(temp_dir, 0o700)
             except OSError:
@@ -574,7 +760,8 @@ class App:
             except CipherError:
                 raise ApiError("解密失败：密码错误或文件已损坏")
             try:
-                os.chmod(temp_path, 0o600)
+                # PDF 默认只读打开：临时明文设为只读，关闭后直接清理，不回写。
+                os.chmod(temp_path, 0o400 if is_pdf else 0o600)
             except OSError:
                 pass
             baseline_hash = self._stable_file_hash(temp_path) or self._file_hash(temp_path)
@@ -593,13 +780,14 @@ class App:
                 "status": "editing",
                 "seen_active": False,
                 "error": None,
+                "no_writeback": is_pdf,
                 "lock": threading.RLock(),
             }
             with self.edit_lock:
                 self.edit_sessions[session["id"]] = session
         except Exception:
             if temp_dir:
-                shutil.rmtree(temp_dir, ignore_errors=True)
+                self._discard_temp_dir(temp_dir)
             with self.state_lock:
                 self.active_edits = max(0, self.active_edits - 1)
             raise
@@ -612,6 +800,7 @@ class App:
             except Exception:
                 launched = False
         if not self.no_open and not launched:
+            _log_edit.warning("未能调起系统默认程序，已取消打开：%s", safe_name)
             self._close_edit_session(session, "canceled")
             self.touch()
             return {
@@ -621,6 +810,13 @@ class App:
                 "temp": None,
             }
 
+        _log_edit.info(
+            "%s：%s（文档 #%s，session=%s）",
+            "只读打开 PDF" if is_pdf else "打开文档编辑",
+            safe_name,
+            doc_id,
+            session["id"][:8],
+        )
         thread = threading.Thread(
             target=self._monitor_edit_session,
             args=(session,),
@@ -637,6 +833,7 @@ class App:
             "temp": temp_path if self.no_open else None,
             "edit_id": session["id"],
             "edit_status": "editing",
+            "no_writeback": is_pdf,
         }
 
     # ------------------------------------------------------------ 编辑回写
@@ -729,10 +926,12 @@ class App:
         return False
 
     def _edit_path_in_use(self, session):
-        path = session["temp_path"]
-        if os.path.isdir("/proc") and self._linux_path_in_use(path):
-            return True
         if self._edit_lock_present(session):
+            return True
+        return self._path_in_use(session["temp_path"])
+
+    def _path_in_use(self, path):
+        if os.path.isdir("/proc") and self._linux_path_in_use(path):
             return True
         if sys.platform == "darwin":
             lsof = shutil.which("lsof")
@@ -764,6 +963,12 @@ class App:
         session["status"] = "error"
         session["error"] = message
         session["last_activity"] = time.time()
+        _log_edit.warning(
+            "编辑会话异常：%s（session=%s）：%s",
+            session["name"],
+            session["id"][:8],
+            message,
+        )
 
     def _unexpected_temp_files(self, session):
         """找出编辑器“另存为”等操作产生的额外文件，避免直接删除。"""
@@ -797,7 +1002,7 @@ class App:
         with session["lock"]:
             if session.get("closed"):
                 return True
-            extra = self._unexpected_temp_files(session)
+            extra = [] if session.get("no_writeback") else self._unexpected_temp_files(session)
             if extra:
                 self._mark_edit_error(
                     session,
@@ -819,6 +1024,16 @@ class App:
             session["status"] = status
             session["error"] = None
             session["finished_at"] = time.time()
+            self._release_temp_dir(session["temp_dir"])
+            if session.get("no_writeback"):
+                _log_edit.info("只读打开已关闭并清理：%s（session=%s）", session["name"], session["id"][:8])
+            else:
+                _log_edit.info(
+                    "编辑会话已关闭（%s）：%s（session=%s）",
+                    status,
+                    session["name"],
+                    session["id"][:8],
+                )
             with self.edit_lock:
                 self.edit_sessions.pop(session["id"], None)
             with self.state_lock:
@@ -841,6 +1056,8 @@ class App:
             if session["status"] == "saving":
                 return False
             session["status"] = "saving"
+            if session.get("no_writeback"):
+                return self._close_edit_session(session, "saved")
             path = session["temp_path"]
             if not os.path.isfile(path):
                 if manual:
@@ -871,12 +1088,24 @@ class App:
                 return False
             except ValueError as exc:
                 if "文档已被删除" in str(exc):
+                    _log_edit.warning(
+                        "文档已被删除，取消写回并清理：%s（文档 #%s，session=%s）",
+                        session["name"],
+                        session["doc_id"],
+                        session["id"][:8],
+                    )
                     return self._close_edit_session(session, "canceled")
                 self._mark_edit_error(session, "加密回写失败：%s" % exc)
                 return False
             except Exception as exc:
                 self._mark_edit_error(session, "加密回写失败：%s" % exc)
                 return False
+            _log_edit.info(
+                "已加密回写：%s（文档 #%s，session=%s）",
+                session["name"],
+                session["doc_id"],
+                session["id"][:8],
+            )
             return self._close_edit_session(session, "saved")
         finally:
             session["lock"].release()
@@ -891,6 +1120,9 @@ class App:
             try:
                 stat = os.stat(path)
             except OSError:
+                if session.get("no_writeback"):
+                    self._close_edit_session(session, "missing")
+                    return
                 self._mark_edit_error(session, "明文临时文件已被移除，无法写回")
                 return
             signature = (stat.st_size, stat.st_mtime_ns)
@@ -922,6 +1154,9 @@ class App:
         labels = {"editing": "编辑中", "saving": "加密回写中", "error": "回写失败"}
         result = []
         for session in sessions:
+            # PDF 只读打开不参与“编辑中”管理。
+            if session.get("no_writeback"):
+                continue
             result.append({
                 "id": session["id"],
                 "doc_id": session["doc_id"],
@@ -1042,6 +1277,7 @@ class App:
             result = self.store.replace_doc_bytes(doc_id, data, self.provider, key)
         except ValueError as exc:
             raise ApiError(str(exc))
+        _log_doc.info("保存纯文本 #%s：%s（%d 字节，编码 %s）", doc_id, row["name"], len(data), encoding)
         self.touch()
         return {
             "ok": True,
@@ -1235,6 +1471,7 @@ class App:
         if not os.path.isfile(source):
             raise ApiError("文档文件缺失", 404)
         if self.store.is_plain_image(row["ext"]):
+            _log_export.debug("准备导出图片资源 #%s：%s", doc_id, name)
             return {
                 "path": source,
                 "name": name,
@@ -1242,6 +1479,7 @@ class App:
                 "temp_dir": None,
             }
         temp_dir = tempfile.mkdtemp(prefix="docspirit-export-")
+        self._protect_temp_dir(temp_dir)
         try:
             os.chmod(temp_dir, 0o700)
         except OSError:
@@ -1254,11 +1492,12 @@ class App:
             except OSError:
                 pass
         except CipherError:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            self._discard_temp_dir(temp_dir)
             raise ApiError("解密失败：密码错误或文件已损坏")
         except Exception:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            self._discard_temp_dir(temp_dir)
             raise
+        _log_export.debug("准备导出文档 #%s：%s", doc_id, name)
         return {
             "path": temp_path,
             "name": name,
@@ -1266,10 +1505,60 @@ class App:
             "temp_dir": temp_dir,
         }
 
+    def cleanup_export(self, info):
+        temp_dir = info.get("temp_dir")
+        if temp_dir:
+            self._release_temp_dir(temp_dir)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
     @staticmethod
-    def cleanup_export(info):
-        if info.get("temp_dir"):
-            shutil.rmtree(info["temp_dir"], ignore_errors=True)
+    def _normalize_zip_name(value):
+        name = str(value or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+        name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name).strip(" .")
+        if not name:
+            name = "文档"
+        if not name.lower().endswith(".zip"):
+            name += ".zip"
+        return name
+
+    def prepare_export_zip(self, payload):
+        """把选中的文件或文件夹打成一个 zip 压缩包，供邮件扩展作为单个附件读取。"""
+        key = self._current_key()
+        manifest = self.build_export_manifest(payload)
+        if not manifest["files"]:
+            raise ApiError("没有可打包的文档")
+        name = self._normalize_zip_name(payload.get("name"))
+        temp_dir = tempfile.mkdtemp(prefix="docspirit-zip-")
+        self._protect_temp_dir(temp_dir)
+        try:
+            os.chmod(temp_dir, 0o700)
+        except OSError:
+            pass
+        zip_path = os.path.join(temp_dir, name)
+        try:
+            build_zip(self.store, manifest, zip_path, self.provider, key)
+        except CipherError:
+            self._discard_temp_dir(temp_dir)
+            raise ApiError("解密失败：密码错误或文件已损坏")
+        except ValueError as exc:
+            self._discard_temp_dir(temp_dir)
+            raise ApiError(str(exc))
+        except Exception:
+            self._discard_temp_dir(temp_dir)
+            raise
+        _log_export.info(
+            "生成压缩包：%s（%d 个文件，%d 字节）",
+            name,
+            manifest["total"],
+            os.path.getsize(zip_path),
+        )
+        self.touch()
+        return {
+            "path": zip_path,
+            "name": name,
+            "temp_dir": temp_dir,
+            "files": manifest["total"],
+        }
 
     def export_to_directory(self, payload):
         key = self._current_key()
@@ -1293,6 +1582,14 @@ class App:
         if not target:
             return {"ok": True, "canceled": True}
         result = export_manifest(self.store, manifest, target, self.provider, key)
+        _log_export.info(
+            "导出到目录：%s → 成功 %d 个，失败 %d 个",
+            target,
+            result.get("exported", 0),
+            result.get("failed", 0),
+        )
+        for message in result.get("errors") or []:
+            _log_export.warning("导出失败：%s", message)
         self.touch()
         result["ok"] = True
         return result
@@ -1496,6 +1793,16 @@ class App:
     def scan_watch(self, watch_id):
         with self.scan_lock:
             result = self.store.scan_watch(watch_id)
+        if result.get("error"):
+            _log_watch.warning("扫描监控目录 #%s 失败：%s", watch_id, result["error"])
+        elif result.get("created") or result.get("missing"):
+            _log_watch.info(
+                "扫描监控目录 #%s：共 %d 个文件，新增 %d，失效 %d",
+                watch_id,
+                result.get("total", 0),
+                result.get("created", 0),
+                result.get("missing", 0),
+            )
         self.touch()
         return result
 
@@ -1514,6 +1821,8 @@ class App:
 
     def ignore_tasks(self, task_ids):
         count = self.store.ignore_tasks(task_ids)
+        if count:
+            _log_watch.info("忽略监控任务 %d 个", count)
         self.touch()
         return {"ignored": count}
 
@@ -1545,6 +1854,13 @@ class App:
             self.touch()
 
         job = self._start_job("import", len(task_ids), runner)
+        _log_job.info(
+            "开始导入任务（job=%s）：%d 个文件 → 层级 %s，保留目录结构=%s",
+            job.id[:8],
+            len(task_ids),
+            node_id if node_id else "根",
+            "是" if preserve_structure else "否",
+        )
         return {"job_id": job.id, "total": job.total}
 
     def get_job(self, job_id):
@@ -1562,13 +1878,24 @@ class App:
             self.active_jobs += 1
 
         def target():
+            started = time.time()
             try:
                 runner(job)
                 if job.status == "running":
                     job.status = "done"
+                _log_job.info(
+                    "后台任务完成：%s（job=%s，完成 %d/%d，失败 %d，耗时 %.1f 秒）",
+                    kind,
+                    job.id[:8],
+                    job.done,
+                    job.total,
+                    job.failed,
+                    time.time() - started,
+                )
             except Exception as exc:  # pragma: no cover - 兜底
                 job.status = "failed"
                 job.errors.append(str(exc))
+                _log_job.exception("后台任务失败：%s（job=%s）：%s", kind, job.id[:8], exc)
             finally:
                 job.updated_at = time.time()
                 with self.state_lock:
@@ -1595,6 +1922,15 @@ class App:
                     except Exception as exc:  # pragma: no cover - 防御
                         scans.append({"path": watch["path"], "error": str(exc)})
         summary["scans"] = scans
+        _log_watch.info(
+            "监控目录同步：新增 %d / 更新 %d / 移除 %d",
+            summary.get("added", 0),
+            summary.get("updated", 0),
+            summary.get("removed", 0),
+        )
+        for item in scans:
+            if item.get("error"):
+                _log_watch.warning("扫描监控目录失败（%s）：%s", item.get("path"), item["error"])
         return summary
 
     def start_scan_loop(self):
@@ -1602,10 +1938,33 @@ class App:
             while True:
                 try:
                     with self.scan_lock:
-                        self.store.scan_all_watches()
+                        results = self.store.scan_all_watches()
+                    for watch_id, result in results.items():
+                        if result.get("error"):
+                            _log_watch.warning("监控扫描失败（#%s）：%s", watch_id, result["error"])
+                        elif result.get("created") or result.get("missing"):
+                            _log_watch.info(
+                                "监控扫描 #%s：共 %d 个文件，新增 %d，失效 %d",
+                                watch_id,
+                                result.get("total", 0),
+                                result.get("created", 0),
+                                result.get("missing", 0),
+                            )
                 except Exception as exc:  # pragma: no cover - 防御
-                    sys.stderr.write("[scan] %s\n" % exc)
+                    _log_watch.exception("监控扫描异常：%s", exc)
                 time.sleep(self.scan_interval)
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    def start_temp_clean_loop(self):
+        """定时清理系统临时目录里遗留的明文临时文件。"""
+        def loop():
+            while True:
+                time.sleep(self.temp_clean_interval)
+                try:
+                    self.cleanup_stale_temp()
+                except Exception as exc:  # pragma: no cover - 防御
+                    _log_temp.exception("定时清理异常：%s", exc)
 
         threading.Thread(target=loop, daemon=True).start()
 
@@ -1623,8 +1982,16 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "DocSpirit/1.4.1"
 
     def log_message(self, fmt, *args):
-        if args and str(args[0]).startswith(("4", "5")):
-            sys.stderr.write("[http] %s - %s\n" % (self.address_string(), fmt % args))
+        # 访问日志由 _dispatch 统一记录；这里只保留底层 HTTP 解析/协议错误。
+        message = fmt % args
+        if message.startswith('"'):
+            _log_http.debug("%s %s", self.address_string(), message)
+        else:
+            _log_http.warning("%s %s", self.address_string(), message)
+
+    def send_response(self, code, message=None):
+        self._status_code = code
+        super().send_response(code, message)
 
     def do_GET(self):
         self._dispatch("GET")
@@ -1701,17 +2068,46 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ 路由
     def _dispatch(self, method):
         self._body_consumed = False
+        self._status_code = 0
+        started = time.time()
         try:
             self._route(method)
         except ApiError as exc:
+            if exc.code >= 500:
+                _log_http.error(
+                    "%s %s -> %d %s（客户端 %s）",
+                    method,
+                    self.path,
+                    exc.code,
+                    exc,
+                    self.address_string(),
+                )
+            else:
+                _log_http.info(
+                    "%s %s -> %d %s（客户端 %s）",
+                    method,
+                    self.path,
+                    exc.code,
+                    exc,
+                    self.address_string(),
+                )
             self._error(exc.code, str(exc))
         except UploadIncomplete as exc:
+            _log_http.info(
+                "%s %s -> 400 %s（客户端 %s）", method, self.path, exc, self.address_string()
+            )
             self._error(400, str(exc))
         except ValueError as exc:
+            _log_http.info(
+                "%s %s -> 400 %s（客户端 %s）", method, self.path, exc, self.address_string()
+            )
             self._error(400, str(exc))
         except BrokenPipeError:
-            pass
+            _log_http.info(
+                "客户端中断连接：%s %s（客户端 %s）", method, self.path, self.address_string()
+            )
         except Exception as exc:  # pragma: no cover - 兜底
+            _log_http.exception("%s %s 处理异常：%s", method, self.path, exc)
             self._error(500, "服务器错误：%s" % exc)
         finally:
             # 防御：如果某个路由没有读取请求体，丢弃它，避免 keep-alive
@@ -1725,6 +2121,22 @@ class Handler(BaseHTTPRequestHandler):
                         self.rfile.read(raw_length)
             except Exception:
                 self.close_connection = True
+            elapsed = time.time() - started
+            _log_http.debug(
+                "%s %s -> %s %.0fms",
+                method,
+                self.path,
+                getattr(self, "_status_code", 0),
+                elapsed * 1000,
+            )
+            if elapsed >= 3.0:
+                _log_http.warning(
+                    "慢请求：%s %s -> %s（%.1f 秒）",
+                    method,
+                    self.path,
+                    getattr(self, "_status_code", 0),
+                    elapsed,
+                )
 
     def _route(self, method):
         app = self.server.app
@@ -1838,6 +2250,15 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/export/directory":
             payload = self._read_json()
             self._json(200, app.export_to_directory(payload))
+            return
+
+        if method == "POST" and path == "/api/export/zip":
+            payload = self._read_json()
+            info = app.prepare_export_zip(payload)
+            try:
+                self._send_file(200, info["path"], "application/zip", info["name"])
+            finally:
+                app.cleanup_export(info)
             return
 
         if method == "POST" and path == "/api/docs":
@@ -2140,6 +2561,8 @@ def main(argv=None):
     import_readme = True
     scan_interval = 5
     status_poll_interval = 3.0
+    temp_clean_interval = 300
+    log_level = "INFO"
     if config_loaded:
         try:
             config_namespace = runpy.run_path(config_path)
@@ -2180,11 +2603,20 @@ def main(argv=None):
                 )
             except (TypeError, ValueError):
                 status_poll_interval = 3.0
+            try:
+                temp_clean_interval = max(
+                    5, int(config_namespace.get("TEMP_CLEAN_INTERVAL_SECONDS", 300))
+                )
+            except (TypeError, ValueError):
+                temp_clean_interval = 300
+            log_level = str(config_namespace.get("LOG_LEVEL", "INFO") or "INFO")
         except Exception as exc:
-            sys.stderr.write("配置文件加载失败：%s\n%s\n" % (config_path, exc))
+            _log_app.error("配置文件加载失败：%s\n%s", config_path, exc)
             return 2
     else:
-        sys.stderr.write("配置文件不存在，保留数据库中的监控目录配置：%s\n" % config_path)
+        _log_app.warning("配置文件不存在，保留数据库中的监控目录配置：%s", config_path)
+
+    configure_logging(log_level)
 
     if args.scan_interval is not None:
         scan_interval = args.scan_interval
@@ -2207,15 +2639,17 @@ def main(argv=None):
         edit_unobserved_timeout=edit_unobserved_timeout,
         import_readme=import_readme,
         status_poll_interval=status_poll_interval,
+        temp_clean_interval=temp_clean_interval,
     )
     if config_loaded:
         sync_summary = app.sync_watch_dirs()
         if sync_summary.get("errors"):
             for message in sync_summary["errors"]:
-                sys.stderr.write("[watch] %s\n" % message)
+                _log_watch.warning("%s", message)
     else:
         sync_summary = {"added": 0, "updated": 0, "removed": 0, "scans": []}
     app.start_scan_loop()
+    app.start_temp_clean_loop()
     server = DocSpiritServer((args.host, args.port), app)
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
 
@@ -2235,6 +2669,7 @@ def main(argv=None):
     )
     print(" 监控扫描: 每 %d 秒" % app.scan_interval)
     print(" 页面状态刷新: 每 %.1f 秒" % app.status_poll_interval)
+    print(" 临时清理: 每 %d 秒" % app.temp_clean_interval)
     print(" 配置文件: %s" % config_path)
     print(" 监控目录: %d 个（新增 %d / 更新 %d / 移除 %d）" % (
         len(app.store.list_watches()),
@@ -2244,6 +2679,15 @@ def main(argv=None):
     ))
     print(" 首次打开页面请设置主密码；Ctrl+C 退出。")
     print("=" * 62)
+    _log_app.info(
+        "服务启动：%s v%s，监听 %s:%d，数据目录 %s，日志级别 %s",
+        APP_NAME,
+        APP_VERSION,
+        args.host,
+        args.port,
+        app.store.data_dir,
+        log_level.upper(),
+    )
     def on_sigterm(signum, frame):
         raise KeyboardInterrupt()
 
@@ -2255,10 +2699,15 @@ def main(argv=None):
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n正在退出…")
+        _log_app.info("收到退出信号，正在停止服务")
+    except Exception as exc:
+        _log_app.exception("服务运行异常：%s", exc)
+        raise
     finally:
         server.server_close()
         app.cleanup_temp()
         app.store.close()
+        _log_app.info("服务已停止")
 
 
 if __name__ == "__main__":

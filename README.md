@@ -212,7 +212,7 @@ EDIT_UNOBSERVED_TIMEOUT_SECONDS = 600
 - 可以跨目录、跨搜索结果继续选择；
 - 切换目录或搜索不会丢失已选内容；
 - 已选文件夹会锁定，避免重复选择其内部文档；
-- 支持批量移动、删除、导出、以邮件发送；
+- 支持批量移动、删除、导出、以邮件发送、压缩后以邮件发送；
 - 底部托盘可以查看已选项目并逐个移除。
 
 ### 导出
@@ -242,6 +242,8 @@ EDIT_UNOBSERVED_TIMEOUT_SECONDS = 600
 扩展**不会保存邮箱密码、不会自动点击发送、不会自动选择密级**。密级、收件人和正文仍由用户在 AnyMacro 页面确认后发送。
 
 直接选中的文件保留原文件名；选中文件夹时，文件夹内文件逐个附加，文件名前加文件夹路径前缀，避免重名。
+
+批量操作还提供“压缩后以邮件发送”：点击后提示设置压缩包文件名（未填写 `.zip` 会自动补全），由后端把所选文件按导出清单的目录结构打成一个 zip 压缩包，再作为单个附件添加到邮件。该功能需要重新加载邮件助手扩展到最新代码。
 
 安装扩展：
 
@@ -302,6 +304,8 @@ WATCH_DIRS = [
 | `WATCH_DIRS` | 监控目录列表 |
 | `WATCH_SCAN_INTERVAL_SECONDS` | 监控目录轮询间隔，默认 5 秒；目录很大时可调大 |
 | `STATUS_POLL_INTERVAL_SECONDS` | 页面状态轮询间隔，默认 3 秒，最小 1 秒 |
+| `TEMP_CLEAN_INTERVAL_SECONDS` | 定时清理遗留明文临时文件的间隔，默认 300 秒；跳过编辑中/待回写/打开中的文件 |
+| `LOG_LEVEL` | 服务日志级别：`DEBUG` / `INFO` / `WARNING` / `ERROR`，默认 `INFO` |
 | `SUPPORTED_EXTENSIONS` | 系统接收的文件扩展名，所有上传、目录上传和监控扫描都按它过滤 |
 | `SHOW_SEARCH_SCORE` | 是否在搜索结果中显示相关度分数 |
 | `SERACH_METHOD` | `RECALL_SORT` 或 `FUZZ` |
@@ -309,6 +313,8 @@ WATCH_DIRS = [
 | `EDIT_MIN_SESSION_SECONDS` | 打开后的最短保护时间 |
 | `EDIT_UNOBSERVED_TIMEOUT_SECONDS` | 无法观测编辑器时的最长等待时间 |
 | `IMPORT_README_ON_FIRST_SETUP` | 首次设置密码时是否导入 README.md，默认 `True` |
+
+服务日志统一带时间戳输出到 stderr（systemd 服务可用 `journalctl --user -u doc-spirit -f` 查看），记录启动/停止、解锁/锁定、文档增删改与上传、编辑会话与加密回写、导入任务、监控扫描、导出与压缩包生成、临时目录清理以及请求异常和慢请求。将 `LOG_LEVEL` 设为 `DEBUG` 可额外查看每次 API 访问日志。
 
 常用命令行参数：
 

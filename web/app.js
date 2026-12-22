@@ -250,7 +250,7 @@ function mailExtensionRequest(payload, onProgress) {
   });
 }
 
-async function sendByEmail(docIds, nodeIds) {
+async function sendByEmail(docIds, nodeIds, extra) {
   docIds = docIds || [];
   nodeIds = nodeIds || [];
   if (!docIds.length && !nodeIds.length) {
@@ -264,8 +264,9 @@ async function sendByEmail(docIds, nodeIds) {
     return;
   }
 
+  const payload = Object.assign({ docIds, nodeIds }, extra || {});
   try {
-    await mailExtensionRequest({ docIds, nodeIds }, (message) => {
+    await mailExtensionRequest(payload, (message) => {
       setExportStatus(message, 'active');
     });
     setExportStatus('已打开邮箱写信页，请选择邮件密级并发送', 'done');
@@ -873,6 +874,9 @@ function renderBatchToolbar(tb) {
   const emailBtn = toolbarButton('以邮件发送', 'ghost', batchEmail);
   emailBtn.id = 'batchEmailBtn';
   tb.appendChild(emailBtn);
+  const zipEmailBtn = toolbarButton('压缩后以邮件发送', 'ghost', batchEmailZip);
+  zipEmailBtn.id = 'batchZipEmailBtn';
+  tb.appendChild(zipEmailBtn);
   const deleteBtn = toolbarButton('删除所选', 'danger-ghost', batchDelete);
   deleteBtn.id = 'batchDeleteBtn';
   tb.appendChild(deleteBtn);
@@ -1096,6 +1100,8 @@ function updateBatchToolbar() {
   if (exportBtn) exportBtn.disabled = count === 0;
   const emailBtn = $('#batchEmailBtn');
   if (emailBtn) emailBtn.disabled = count === 0;
+  const zipEmailBtn = $('#batchZipEmailBtn');
+  if (zipEmailBtn) zipEmailBtn.disabled = count === 0;
   const deleteBtn = $('#batchDeleteBtn');
   if (deleteBtn) deleteBtn.disabled = count === 0;
   renderBatchTray();
@@ -1431,6 +1437,32 @@ async function batchEmail() {
   const docIds = items.filter((item) => item.type === 'doc').map((item) => item.id);
   const nodeIds = items.filter((item) => item.type === 'node').map((item) => item.id);
   await sendByEmail(docIds, nodeIds);
+}
+
+function defaultZipName() {
+  const now = new Date();
+  const pad = (num) => String(num).padStart(2, '0');
+  const stamp = now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) +
+    '-' + pad(now.getHours()) + pad(now.getMinutes());
+  return 'doc-spirit-' + stamp + '.zip';
+}
+
+async function batchEmailZip() {
+  const items = [...state.batchSelection.values()];
+  if (!items.length) { setExportStatus('请先选择要发送的项目', 'error'); return; }
+  const input = await promptText(
+    '压缩后以邮件发送',
+    '压缩包文件名',
+    defaultZipName(),
+    '打包并发送',
+    '将所选文件打成一个 zip 压缩包，作为单个附件添加到邮件；未填写 .zip 扩展名会自动补全。'
+  );
+  if (!input) return;
+  let zipName = input.replace(/[\\/:*?"<>|]/g, '_').trim() || defaultZipName();
+  if (!/\.zip$/i.test(zipName)) zipName += '.zip';
+  const docIds = items.filter((item) => item.type === 'doc').map((item) => item.id);
+  const nodeIds = items.filter((item) => item.type === 'node').map((item) => item.id);
+  await sendByEmail(docIds, nodeIds, { zipName });
 }
 
 async function batchMove() {
@@ -2273,8 +2305,9 @@ async function openWithSystem(docId, name) {
   try {
     const result = await api('/api/docs/' + docId + '/open', { method: 'POST', body: {} });
     if (result.no_writeback) {
-      if (result.launched) toast('已打开图片：' + name);
-      else if (result.temp) toast('图片明文位置：' + result.temp);
+      const isImage = previewType(name) === 'image';
+      if (result.launched) toast((isImage ? '已打开图片：' : '已只读打开（不写回）：') + name);
+      else if (result.temp) toast((isImage ? '图片明文位置：' : '只读明文位置：') + result.temp);
       else toast('未能调起系统默认程序：' + name, true);
       return;
     }

@@ -23,6 +23,13 @@ WATCH_SCAN_INTERVAL_SECONDS 控制监控目录的轮询间隔，默认 5 秒。
 STATUS_POLL_INTERVAL_SECONDS 控制页面状态（编辑中、待导入任务等）的
 轮询间隔，默认 3 秒，最小 1 秒。调小可以让状态变化更及时，但会增加请求频率。
 
+TEMP_CLEAN_INTERVAL_SECONDS 控制定时清理遗留明文临时文件的间隔，默认 300 秒
+（每 5 分钟）。清理时会跳过正在编辑/等待回写的会话目录、正在处理的导出/打包
+目录，以及仍被进程打开或存在编辑器锁文件的目录。
+
+LOG_LEVEL 控制服务日志级别，可选 DEBUG / INFO / WARNING / ERROR，默认 INFO。
+日志统一带时间戳输出到 stderr（由 systemd 或终端负责收集）。
+
 SERACH_METHOD 控制搜索方法（变量名沿用 SERACH_METHOD）：
   "RECALL_SORT"  FTS/LIKE 召回后用 difflib 等规则重排，支持错字容错，默认
   "FUZZ"         fzf 式子序列匹配，查询字符必须按顺序出现，不做错字替换
@@ -61,6 +68,12 @@ WATCH_SCAN_INTERVAL_SECONDS = 5
 
 # 页面状态轮询间隔（秒），控制“编辑中”角标、待导入任务等状态刷新。
 STATUS_POLL_INTERVAL_SECONDS = 3
+
+# 定时清理遗留明文临时文件的间隔（秒），默认每 5 分钟执行一次。
+TEMP_CLEAN_INTERVAL_SECONDS = 300
+
+# 服务日志级别：DEBUG / INFO / WARNING / ERROR。
+LOG_LEVEL = "INFO"
 
 # 系统支持的文件扩展名（不区分大小写）。
 # 所有上传、目录上传和监控扫描都只接收这些扩展名；没有扩展名的文件会被忽略。

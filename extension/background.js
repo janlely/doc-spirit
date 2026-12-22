@@ -80,56 +80,88 @@ async function handlePrepare(message, sender) {
   const senderTabId = sender.tab && sender.tab.id;
   const requestId = String(message.requestId || '');
 
-  await notifyProgress(senderTabId, requestId, '正在读取导出清单…');
-  const manifest = await fetchJson(pageOrigin + '/api/export/manifest', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ doc_ids: docIds, node_ids: nodeIds }),
-    credentials: 'include',
-  });
-
-  const entries = Array.isArray(manifest.files) ? manifest.files : [];
-  if (!entries.length) {
-    return { ok: false, error: '没有可发送的文件' };
-  }
-  if (entries.length > MAX_FILES) {
-    return { ok: false, error: '一次最多发送 ' + MAX_FILES + ' 个文件' };
-  }
-  if (Number(manifest.total_size || 0) > MAX_TOTAL_BYTES) {
-    return { ok: false, error: '附件总大小超过 ' + Math.round(MAX_TOTAL_BYTES / 1024 / 1024) + ' MB' };
-  }
-
   const packed = [];
   let totalSize = 0;
 
-  for (let i = 0; i < entries.length; i += 1) {
-    const item = entries[i];
-    await notifyProgress(
-      senderTabId,
-      requestId,
-      '正在准备附件 ' + (i + 1) + '/' + entries.length + '：' + (item.name || '')
-    );
-
-    const response = await fetch(
-      pageOrigin + '/api/docs/' + encodeURIComponent(String(item.doc_id)) + '/export',
-      { credentials: 'include' }
-    );
+  if (payload.zipName) {
+    // 压缩后以邮件发送：服务端把所选文件打成单个 zip，作为唯一附件添加。
+    const zipName = attachmentZipName(payload.zipName);
+    await notifyProgress(senderTabId, requestId, '正在打包压缩包：' + zipName);
+    const response = await fetch(pageOrigin + '/api/export/zip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ doc_ids: docIds, node_ids: nodeIds, name: zipName }),
+      credentials: 'include',
+    });
     if (!response.ok) {
-      throw new Error((item.name || '文档') + '：读取失败（HTTP ' + response.status + '）');
+      let message = '打包失败（HTTP ' + response.status + '）';
+      if (response.status === 401) {
+        message = 'Doc Spirit 已锁定，请先解锁';
+      } else {
+        try {
+          const data = await response.json();
+          if (data && data.error) message = data.error;
+        } catch (err) {}
+      }
+      throw new Error(message);
     }
-
     const blob = await response.blob();
     totalSize += blob.size;
-    if (totalSize > MAX_TOTAL_BYTES) {
-      return { ok: false, error: '附件总大小超过 ' + Math.round(MAX_TOTAL_BYTES / 1024 / 1024) + ' MB' };
-    }
-
     packed.push({
-      name: attachmentName(item),
-      type: blob.type || 'application/octet-stream',
+      name: zipName,
+      type: 'application/zip',
       size: blob.size,
       data: await blobToBase64(blob),
     });
+  } else {
+    await notifyProgress(senderTabId, requestId, '正在读取导出清单…');
+    const manifest = await fetchJson(pageOrigin + '/api/export/manifest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ doc_ids: docIds, node_ids: nodeIds }),
+      credentials: 'include',
+    });
+
+    const entries = Array.isArray(manifest.files) ? manifest.files : [];
+    if (!entries.length) {
+      return { ok: false, error: '没有可发送的文件' };
+    }
+    if (entries.length > MAX_FILES) {
+      return { ok: false, error: '一次最多发送 ' + MAX_FILES + ' 个文件' };
+    }
+    if (Number(manifest.total_size || 0) > MAX_TOTAL_BYTES) {
+      return { ok: false, error: '附件总大小超过 ' + Math.round(MAX_TOTAL_BYTES / 1024 / 1024) + ' MB' };
+    }
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const item = entries[i];
+      await notifyProgress(
+        senderTabId,
+        requestId,
+        '正在准备附件 ' + (i + 1) + '/' + entries.length + '：' + (item.name || '')
+      );
+
+      const response = await fetch(
+        pageOrigin + '/api/docs/' + encodeURIComponent(String(item.doc_id)) + '/export',
+        { credentials: 'include' }
+      );
+      if (!response.ok) {
+        throw new Error((item.name || '文档') + '：读取失败（HTTP ' + response.status + '）');
+      }
+
+      const blob = await response.blob();
+      totalSize += blob.size;
+      if (totalSize > MAX_TOTAL_BYTES) {
+        return { ok: false, error: '附件总大小超过 ' + Math.round(MAX_TOTAL_BYTES / 1024 / 1024) + ' MB' };
+      }
+
+      packed.push({
+        name: attachmentName(item),
+        type: blob.type || 'application/octet-stream',
+        size: blob.size,
+        data: await blobToBase64(blob),
+      });
+    }
   }
 
   const pending = {
@@ -193,6 +225,17 @@ function normalizeOrigin(value) {
   } catch (err) {
     return '';
   }
+}
+
+function attachmentZipName(value) {
+  let name = String(value || '')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!name) name = '文档';
+  if (name.length > 176) name = name.slice(0, 176).trim();
+  if (!/\.zip$/i.test(name)) name += '.zip';
+  return name;
 }
 
 function attachmentName(item) {
