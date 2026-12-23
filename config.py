@@ -27,6 +27,10 @@ TEMP_CLEAN_INTERVAL_SECONDS 控制定时清理遗留明文临时文件的间隔�
 （每 5 分钟）。清理时会跳过正在编辑/等待回写的会话目录、正在处理的导出/打包
 目录，以及仍被进程打开或存在编辑器锁文件的目录。
 
+TRASH_AUTO_CLEAN_ENABLED 控制是否自动清空回收站（监控目录导入后源文件会移入
+trash/），默认 False 关闭。开启后服务按 TRASH_AUTO_CLEAN_INTERVAL_SECONDS
+的周期自动清空整个回收站，默认 7 天一次。页面“回收站”中也提供手动清空入口。
+
 LOG_LEVEL 控制服务日志级别，可选 DEBUG / INFO / WARNING / ERROR，默认 INFO。
 日志统一带时间戳输出到 stderr（由 systemd 或终端负责收集）。
 
@@ -71,6 +75,11 @@ STATUS_POLL_INTERVAL_SECONDS = 3
 
 # 定时清理遗留明文临时文件的间隔（秒），默认每 5 分钟执行一次。
 TEMP_CLEAN_INTERVAL_SECONDS = 300
+
+# 回收站自动清空：默认关闭。开启后按下面的周期自动清空整个回收站
+# （trash/ 中监控导入后移入的源文件），默认 7 天执行一次。
+TRASH_AUTO_CLEAN_ENABLED = False
+TRASH_AUTO_CLEAN_INTERVAL_SECONDS = 7 * 24 * 3600
 
 # 服务日志级别：DEBUG / INFO / WARNING / ERROR。
 LOG_LEVEL = "INFO"

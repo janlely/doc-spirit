@@ -24,6 +24,9 @@ encrypted_test/
 waiting/
 trash/
 
+# 图标源图目录（512x512 原图；前端使用 web/icons 下的 64x64 版本）
+/icons/
+
 # ---------- 发布产物 ----------
 dist/
 *.tar.gz

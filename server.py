@@ -86,6 +86,7 @@ _log_export = _logger("export")
 _log_watch = _logger("watch")
 _log_job = _logger("job")
 _log_temp = _logger("temp-clean")
+_log_trash = _logger("trash")
 
 API_NODE = re.compile(r"^/api/nodes/(\d+)$")
 API_DOC = re.compile(r"^/api/docs/(\d+)$")
@@ -218,7 +219,8 @@ class App:
                  search_method="RECALL_SORT",
                  edit_close_grace=4.0, edit_min_session=15.0,
                  edit_unobserved_timeout=600.0, import_readme=True,
-                 status_poll_interval=3.0, temp_clean_interval=300):
+                 status_poll_interval=3.0, temp_clean_interval=300,
+                 trash_auto_clean=False, trash_clean_interval=7 * 24 * 3600):
         self.store = Store(
             data_dir,
             search_mode=search_mode,
@@ -247,6 +249,8 @@ class App:
         self.edit_unobserved_timeout = max(0.0, float(edit_unobserved_timeout))
         self.status_poll_interval = max(1.0, float(status_poll_interval))
         self.temp_clean_interval = max(5, int(temp_clean_interval))
+        self.trash_auto_clean = bool(trash_auto_clean)
+        self.trash_clean_interval = max(5, int(trash_clean_interval))
         self.protected_temp_dirs = set()
         self.protected_temp_lock = threading.Lock()
         self.import_readme = bool(import_readme)
@@ -323,6 +327,8 @@ class App:
             "scan_interval": self.scan_interval,
             "status_poll_interval": self.status_poll_interval,
             "temp_clean_interval": self.temp_clean_interval,
+            "trash_auto_clean": self.trash_auto_clean,
+            "trash_clean_interval": self.trash_clean_interval,
             "active_jobs": active_jobs,
             "active_uploads": active_uploads,
             "active_edits": active_edits,
@@ -497,6 +503,75 @@ class App:
         if removed:
             _log_temp.info("定时清理临时文件：删除 %d 个遗留目录", removed)
         return removed
+
+    # ------------------------------------------------------------ 回收站
+    def list_trash(self):
+        """查看回收站：监控目录导入后移入的历史源文件。"""
+        result = self.store.list_trash()
+        result["auto_clean"] = {
+            "enabled": self.trash_auto_clean,
+            "interval": self.trash_clean_interval,
+        }
+        return result
+
+    def empty_trash(self):
+        """手动清空回收站。"""
+        result = self.store.empty_trash()
+        if result.get("errors"):
+            _log_trash.warning(
+                "清空回收站部分失败：%s", "；".join(result["errors"])[:500]
+            )
+        _log_trash.info(
+            "清空回收站：删除 %d 个文件，释放 %d 字节",
+            result.get("removed_files", 0),
+            result.get("freed_bytes", 0),
+        )
+        self.touch()
+        return result
+
+    def import_trash_file(self, payload):
+        """从回收站重新导入文件到指定层级（未指定则导入“全部文档”）。"""
+        key = self._current_key()
+        rel_path = str(payload.get("path") or "")
+        raw_node = payload.get("node_id")
+        node_id = None
+        if raw_node not in (None, 0, "0", ""):
+            try:
+                node_id = int(raw_node)
+            except (TypeError, ValueError):
+                raise ApiError("node_id 无效")
+        doc = self.store.import_trash_file(
+            rel_path, node_id, self.provider, key
+        )
+        _log_trash.info(
+            "从回收站重新导入：%s -> 文档 #%s（%s 字节）",
+            rel_path,
+            doc.get("id"),
+            doc.get("size"),
+        )
+        self.touch()
+        return {"ok": True, "doc": doc}
+
+    def start_trash_clean_loop(self):
+        """按 config.py 配置的周期自动清空回收站；默认关闭。"""
+        if not self.trash_auto_clean:
+            return
+
+        def loop():
+            while True:
+                time.sleep(self.trash_clean_interval)
+                try:
+                    result = self.store.empty_trash()
+                    if result.get("removed_files"):
+                        _log_trash.info(
+                            "自动清空回收站：删除 %d 个文件，释放 %d 字节",
+                            result["removed_files"],
+                            result["freed_bytes"],
+                        )
+                except Exception as exc:  # pragma: no cover - 防御
+                    _log_trash.exception("自动清空回收站异常：%s", exc)
+
+        threading.Thread(target=loop, daemon=True).start()
 
     def _current_key(self):
         with self.state_lock:
@@ -1824,11 +1899,19 @@ class App:
         return result
 
     def ignore_tasks(self, task_ids):
-        count = self.store.ignore_tasks(task_ids)
-        if count:
-            _log_watch.info("忽略监控任务 %d 个", count)
+        result = self.store.ignore_tasks(task_ids)
+        if result.get("ignored"):
+            _log_watch.info(
+                "忽略监控任务 %d 个，移入回收站 %d 个",
+                result.get("ignored", 0),
+                result.get("moved", 0),
+            )
+        if result.get("errors"):
+            _log_watch.warning(
+                "忽略任务时移入回收站失败：%s", "；".join(result["errors"])[:500]
+            )
         self.touch()
-        return {"ignored": count}
+        return result
 
     def start_task_import(self, task_ids, node_id, preserve_structure):
         if not task_ids:
@@ -2472,6 +2555,20 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
+        if method == "GET" and path == "/api/trash":
+            self._json(200, app.list_trash())
+            return
+
+        if method == "POST" and path == "/api/trash/empty":
+            self._read_json()
+            self._json(200, app.empty_trash())
+            return
+
+        if method == "POST" and path == "/api/trash/import":
+            payload = self._read_json()
+            self._json(200, app.import_trash_file(payload))
+            return
+
         match = API_TASK.match(path)
         if method == "PATCH" and match:
             payload = self._read_json()
@@ -2575,6 +2672,8 @@ def main(argv=None):
     scan_interval = 5
     status_poll_interval = 3.0
     temp_clean_interval = 300
+    trash_auto_clean = False
+    trash_clean_interval = 7 * 24 * 3600
     log_level = "INFO"
     if config_loaded:
         try:
@@ -2622,6 +2721,18 @@ def main(argv=None):
                 )
             except (TypeError, ValueError):
                 temp_clean_interval = 300
+            trash_auto_clean = bool(config_namespace.get("TRASH_AUTO_CLEAN_ENABLED", False))
+            try:
+                trash_clean_interval = max(
+                    5,
+                    int(
+                        config_namespace.get(
+                            "TRASH_AUTO_CLEAN_INTERVAL_SECONDS", 7 * 24 * 3600
+                        )
+                    ),
+                )
+            except (TypeError, ValueError):
+                trash_clean_interval = 7 * 24 * 3600
             log_level = str(config_namespace.get("LOG_LEVEL", "INFO") or "INFO")
         except Exception as exc:
             _log_app.error("配置文件加载失败：%s\n%s", config_path, exc)
@@ -2653,6 +2764,8 @@ def main(argv=None):
         import_readme=import_readme,
         status_poll_interval=status_poll_interval,
         temp_clean_interval=temp_clean_interval,
+        trash_auto_clean=trash_auto_clean,
+        trash_clean_interval=trash_clean_interval,
     )
     if config_loaded:
         sync_summary = app.sync_watch_dirs()
@@ -2663,6 +2776,7 @@ def main(argv=None):
         sync_summary = {"added": 0, "updated": 0, "removed": 0, "scans": []}
     app.start_scan_loop()
     app.start_temp_clean_loop()
+    app.start_trash_clean_loop()
     server = DocSpiritServer((args.host, args.port), app)
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
 
@@ -2683,6 +2797,10 @@ def main(argv=None):
     print(" 监控扫描: 每 %d 秒" % app.scan_interval)
     print(" 页面状态刷新: 每 %.1f 秒" % app.status_poll_interval)
     print(" 临时清理: 每 %d 秒" % app.temp_clean_interval)
+    print(
+        " 回收站自动清空: %s"
+        % ("每 %d 秒" % app.trash_clean_interval if app.trash_auto_clean else "关闭")
+    )
     print(" 配置文件: %s" % config_path)
     print(" 监控目录: %d 个（新增 %d / 更新 %d / 移除 %d）" % (
         len(app.store.list_watches()),

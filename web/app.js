@@ -26,6 +26,61 @@ const IGNORED_UPLOAD_SUFFIXES = [
 ];
 const DOC_SORT_STORAGE_KEY = 'docSpirit.docSort';
 
+// 常见文档格式 -> web/icons 下的格式图标（无对应图标的格式回退为文字图标）。
+const DOC_ICON_FILES = {
+  doc: 'doc', docx: 'docx', docm: 'docm', dot: 'docx', dotx: 'docx', dotm: 'docx',
+  xls: 'xls', xlsx: 'xlsx', xlsm: 'xlsx', xlsb: 'xlsx', xlt: 'xlsx', xltx: 'xlsx',
+  xltm: 'xlsx', csv: 'csv',
+  ppt: 'ppt', pptx: 'pptx', pptm: 'pptx', pps: 'pptx', ppsx: 'pptx', ppsm: 'pptx',
+  pot: 'pptx', potx: 'pptx', potm: 'pptx',
+  pdf: 'pdf', txt: 'txt', md: 'md', markdown: 'md',
+  wps: 'wps', wpt: 'wps', et: 'et', ett: 'et',
+  jpg: 'jpg', jpeg: 'jpeg', png: 'png', webp: 'webp',
+};
+
+function docIconUrl(name) {
+  const lower = String(name || '').toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  if (dot <= 0) return null;
+  const file = DOC_ICON_FILES[lower.slice(dot + 1)];
+  return file ? '/icons/' + file + '.png' : null;
+}
+
+const FOLDER_ICON_URL = '/icons/dir.png';
+
+function docIconImg(url, alt, title) {
+  const img = document.createElement('img');
+  img.src = url;
+  img.alt = alt || '';
+  if (title) img.title = title;
+  img.loading = 'lazy';
+  img.draggable = false;
+  return img;
+}
+
+function setFolderIcon(icon, locked) {
+  icon.classList.toggle('doc-icon-image', !locked);
+  icon.textContent = '';
+  if (locked) {
+    icon.textContent = '锁';
+    return;
+  }
+  icon.appendChild(docIconImg(FOLDER_ICON_URL, '文件夹'));
+}
+
+function createDocIcon(doc) {
+  const icon = document.createElement('div');
+  icon.className = 'doc-icon';
+  const iconUrl = docIconUrl(doc.name);
+  if (iconUrl) {
+    icon.classList.add('doc-icon-image');
+    icon.appendChild(docIconImg(iconUrl, (doc.ext || '').replace('.', '') || '文档', doc.name));
+  } else {
+    icon.textContent = (doc.ext || '').replace('.', '').slice(0, 4) || 'DOC';
+  }
+  return icon;
+}
+
 function loadDocSort() {
   try {
     const saved = localStorage.getItem(DOC_SORT_STORAGE_KEY);
@@ -43,6 +98,8 @@ const state = {
   searchSeq: 0,
   nodeSeq: 0,
   taskSeq: 0,
+  trashSeq: 0,
+  trash: null,
   treeCache: new Map(),
   watches: [],
   tasks: [],
@@ -1074,7 +1131,7 @@ function updateBatchSelectionUI() {
     if (row.dataset.batchType === 'node') {
       row.classList.toggle('batch-locked', selected);
       const icon = row.querySelector('.doc-icon');
-      if (icon) icon.textContent = selected ? '锁' : 'DIR';
+      if (icon) setFolderIcon(icon, selected);
       const meta = row.querySelector('.doc-meta');
       if (meta) {
         meta.textContent = selected
@@ -1656,7 +1713,7 @@ function folderRow(node) {
   row.dataset.hasChildren = node.has_children ? '1' : '0';
   const icon = document.createElement('div');
   icon.className = 'doc-icon';
-  icon.textContent = lockedInBatch ? '锁' : 'DIR';
+  setFolderIcon(icon, lockedInBatch);
   const main = document.createElement('div');
   main.className = 'doc-main';
   const name = document.createElement('div');
@@ -1781,9 +1838,7 @@ function docRow(doc) {
   row.className = 'doc-row';
   row.draggable = !state.batchMode;
   row.dataset.id = doc.id;
-  const icon = document.createElement('div');
-  icon.className = 'doc-icon';
-  icon.textContent = (doc.ext || '').replace('.', '').slice(0, 4) || 'DOC';
+  const icon = createDocIcon(doc);
   const main = document.createElement('div');
   main.className = 'doc-main';
   const name = document.createElement('div');
@@ -2116,6 +2171,7 @@ function renderSearch(query, results) {
   for (const result of results) {
     const row = document.createElement('div');
     row.className = 'result-row';
+    const icon = createDocIcon(result);
     const name = document.createElement('div');
     name.className = 'result-name';
     name.innerHTML = highlight(result.name, terms);
@@ -2145,10 +2201,10 @@ function renderSearch(query, results) {
       const score = document.createElement('div');
       score.className = 'score';
       score.textContent = result.score + ' 分';
-      row.append(name, path, score, resultActions);
+      row.append(icon, name, path, score, resultActions);
     } else {
       row.classList.add('no-score');
-      row.append(name, path, resultActions);
+      row.append(icon, name, path, resultActions);
     }
     if (state.batchMode) {
       addBatchCheck(row, 'doc', result, result.path_ids || [], result.path || []);
@@ -3264,10 +3320,16 @@ function openUploadDialog(options) {
       return;
     }
     const { folders, files } = uploadGroups();
-    const addIcon = (text, folder) => {
+    const addIcon = (text, folder, fileName) => {
       const icon = document.createElement('span');
       icon.className = 'upload-item-icon' + (folder ? ' folder' : '');
-      icon.textContent = text;
+      const url = folder ? FOLDER_ICON_URL : (fileName ? docIconUrl(fileName) : null);
+      if (url) {
+        icon.classList.add('doc-icon-image');
+        icon.appendChild(docIconImg(url, folder ? '文件夹' : text));
+      } else {
+        icon.textContent = text;
+      }
       return icon;
     };
     const addRemove = (onClick) => {
@@ -3319,7 +3381,7 @@ function openUploadDialog(options) {
       meta.textContent = fmtSize(item.file.size);
       const ext = (item.file.name.split('.').pop() || 'DOC').slice(0, 4).toUpperCase();
       row.append(
-        addIcon(ext, false),
+        addIcon(ext, false, item.file.name),
         name,
         meta,
         addRemove(() => {
@@ -3715,6 +3777,7 @@ function renderTaskView() {
   tb.appendChild(batchBtn);
   tb.appendChild(toolbarButton('导入所选', 'primary', importSelectedTasks));
   tb.appendChild(toolbarButton('忽略所选', 'ghost', ignoreSelectedTasks));
+  tb.appendChild(toolbarButton('回收站', 'ghost', openTrashView));
   tb.appendChild(toolbarButton('立即扫描全部', 'ghost', scanAllWatches));
   tb.appendChild(toolbarButton('刷新', 'ghost', () => loadTaskView(state.watchFilter)));
   if (state.watchFilter) {
@@ -3755,6 +3818,10 @@ function renderTaskList() {
   const list = $('#list');
   list.classList.remove('batch-mode');
   list.innerHTML = '';
+  const hint = document.createElement('div');
+  hint.className = 'trash-hint-bar';
+  hint.textContent = '提示：文档导入或忽略后，源文件会从监控目录移动到回收站，不会直接删除；可通过工具栏或监控菜单打开「回收站」查看或重新导入。';
+  list.appendChild(hint);
   if (!state.tasks.length) {
     const empty = document.createElement('div');
     empty.className = 'empty';
@@ -3897,14 +3964,15 @@ async function ignoreSelectedTasks() {
   if (!state.taskSelection.size) { toast('请先选择任务', true); return; }
   const confirmed = await confirmDialog(
     '忽略任务',
-    '<div class="warning-box">这些文件会被标记为已忽略，不再出现在待导入列表；源文件保持不动。</div>',
+    '<div class="warning-box">这些文件会被标记为已忽略，不再出现在待导入列表；源文件会移入回收站，之后可在回收站中重新导入。</div>',
     '忽略',
     false
   );
   if (!confirmed) return;
   try {
     const result = await api('/api/tasks/ignore', { method: 'POST', body: { task_ids: [...state.taskSelection] } });
-    toast('已忽略 ' + result.ignored + ' 个任务');
+    toast('已忽略 ' + result.ignored + ' 个任务' +
+      (result.moved !== undefined ? '，移入回收站 ' + result.moved + ' 个' : ''));
     state.taskSelection.clear();
     await loadTaskView(state.watchFilter);
     await loadWatches();
@@ -3964,6 +4032,168 @@ function showJobDialog(jobId, total) {
     }
   };
   setTimeout(poll, 200);
+}
+
+/* ---------------------------------------------------------------- 回收站 */
+function fmtDuration(seconds) {
+  const value = Math.max(0, Math.round(Number(seconds) || 0));
+  if (value >= 86400 && value % 86400 === 0) return (value / 86400) + ' 天';
+  if (value >= 3600 && value % 3600 === 0) return (value / 3600) + ' 小时';
+  if (value >= 60 && value % 60 === 0) return (value / 60) + ' 分钟';
+  return value + ' 秒';
+}
+
+async function openTrashView() {
+  state.batchMode = false;
+  state.batchSelection.clear();
+  renderBatchTray();
+  state.mode = 'trash';
+  $('#searchInput').value = '';
+  await loadTrashView();
+  updateSidebarActive();
+}
+
+async function loadTrashView() {
+  state.mode = 'trash';
+  const seq = ++state.trashSeq;
+  try {
+    const data = await api('/api/trash');
+    if (seq !== state.trashSeq || state.mode !== 'trash') return;
+    state.trash = data;
+    renderTrashView();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderTrashView() {
+  const data = state.trash || { files: [], count: 0, total_size: 0 };
+  const files = data.files || [];
+  const wrap = $('#breadcrumb');
+  wrap.innerHTML = '';
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'crumb back-crumb';
+  back.textContent = '← 返回文档库';
+  back.title = '回到文档列表';
+  back.addEventListener('click', () => selectNode(state.node || 0));
+  wrap.appendChild(back);
+  const title = document.createElement('span');
+  title.className = 'search-title';
+  title.textContent = '回收站 · ' + (data.count || 0) + ' 个文件 · ' + fmtSize(data.total_size || 0);
+  title.title = data.trash_dir || '';
+  wrap.appendChild(title);
+
+  const tb = $('#toolbar');
+  tb.innerHTML = '';
+  const emptyBtn = toolbarButton('清空回收站', 'danger-ghost', emptyTrash);
+  emptyBtn.disabled = !files.length;
+  tb.appendChild(emptyBtn);
+  tb.appendChild(toolbarButton('刷新', 'ghost', () => loadTrashView()));
+  const spacer = document.createElement('span');
+  spacer.className = 'spacer';
+  tb.appendChild(spacer);
+  const auto = (data.auto_clean) || {};
+  const hint = document.createElement('span');
+  hint.className = 'hint';
+  hint.textContent = auto.enabled
+    ? '自动清空：每 ' + fmtDuration(auto.interval) + ' 执行一次'
+    : '自动清空：关闭（可在 config.py 中开启）';
+  tb.appendChild(hint);
+
+  renderTrashList(files);
+}
+
+function renderTrashList(files) {
+  const list = $('#list');
+  list.classList.remove('batch-mode');
+  list.innerHTML = '';
+  if (!files.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = '回收站是空的。监控目录导入或忽略后的源文件会移入这里；可在此重新导入或手动清空，或在 config.py 中开启自动清空。';
+    list.appendChild(empty);
+    return;
+  }
+  for (const item of files) list.appendChild(trashRow(item));
+}
+
+function trashRow(item) {
+  const row = document.createElement('div');
+  row.className = 'trash-row';
+  const icon = document.createElement('span');
+  icon.className = 'trash-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML = '<svg viewBox="0 0 16 16"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.7 4.5l.5 8a1 1 0 0 0 1 .95h3.6a1 1 0 0 0 1-.95l.5-8M6.7 7.2v4.4M9.3 7.2v4.4"/></svg>';
+  const main = document.createElement('div');
+  main.className = 'trash-main';
+  const name = document.createElement('div');
+  name.className = 'trash-name';
+  name.textContent = item.name;
+  name.title = item.path;
+  const path = document.createElement('div');
+  path.className = 'trash-path';
+  path.textContent = item.path + (item.batch ? ' · 批次 ' + item.batch : '');
+  path.title = item.path;
+  const meta = document.createElement('div');
+  meta.className = 'trash-meta';
+  const size = document.createElement('span');
+  size.textContent = fmtSize(item.size);
+  const imported = document.createElement('span');
+  imported.textContent = '导入于 ' + fmtTime(item.imported_at);
+  const modified = document.createElement('span');
+  modified.textContent = '源文件修改于 ' + fmtTime(item.mtime);
+  meta.append(size, imported, modified);
+  main.append(name, path, meta);
+  const actions = document.createElement('div');
+  actions.className = 'trash-actions';
+  const reimportBtn = document.createElement('button');
+  reimportBtn.type = 'button';
+  reimportBtn.className = 'row-btn trash-reimport-btn';
+  reimportBtn.textContent = '重新导入';
+  reimportBtn.title = '选择目标文件夹，把文件重新导入文档库并移出回收站';
+  reimportBtn.addEventListener('click', () => reimportTrashFile(item));
+  actions.appendChild(reimportBtn);
+  row.append(icon, main, actions);
+  return row;
+}
+
+async function reimportTrashFile(item) {
+  const picked = await pickNode(
+    state.node || 0,
+    (state.path || []).slice(),
+    '重新导入到'
+  );
+  if (!picked) return;
+  try {
+    const result = await api('/api/trash/import', {
+      method: 'POST',
+      body: { path: item.path, node_id: picked.id || 0 },
+    });
+    const doc = (result && result.doc) || {};
+    toast('已重新导入：' + (doc.name || item.name));
+    invalidateTree();
+    await loadTrashView();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function emptyTrash() {
+  const data = state.trash || {};
+  const files = data.files || [];
+  if (!files.length) { toast('回收站已经是空的', true); return; }
+  const confirmed = await confirmDialog(
+    '清空回收站',
+    '<div class="warning-box">回收站保存的是监控导入或忽略后移入的源文件。清空后 ' + files.length +
+      ' 个文件（共 ' + fmtSize(data.total_size || 0) + '）将被永久删除，无法恢复。</div>',
+    '清空',
+    true
+  );
+  if (!confirmed) return;
+  const result = await api('/api/trash/empty', { method: 'POST', body: {} });
+  toast('已清空回收站：删除 ' + (result.removed_files || 0) + ' 个文件，释放 ' + fmtSize(result.freed_bytes || 0));
+  await loadTrashView();
 }
 
 /* ---------------------------------------------------------------- 轮询 / 键盘 */
@@ -4045,6 +4275,7 @@ document.addEventListener('click', (event) => {
   if (!event.target.closest('.watch-wrap')) setWatchMenu(false);
 });
 $('#tasksBtn').addEventListener('click', () => { setWatchMenu(false); openTaskView(null); });
+$('#trashBtn').addEventListener('click', () => { setWatchMenu(false); openTrashView(); });
 $('#editBtn').addEventListener('click', () => { setWatchMenu(false); openEditSessionsDialog(); });
 
 boot();

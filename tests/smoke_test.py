@@ -228,6 +228,47 @@ def run_readme_import_test(failures):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def run_trash_auto_clean_test(failures):
+    """独立验证开启 TRASH_AUTO_CLEAN 后，后台线程会周期性清空回收站。"""
+    def check(name, condition, detail=""):
+        print(("PASS  " if condition else "FAIL  ") + name + (("  " + str(detail)) if detail else ""))
+        if not condition:
+            failures.append(name)
+
+    work = Path(tempfile.mkdtemp(prefix="docspirit-trash-test-"))
+    try:
+        from server import App
+
+        trash_dir = work / "trash"
+        batch_dir = trash_dir / "20260101-000000-abcd1234" / "watch-1-in"
+        batch_dir.mkdir(parents=True)
+        stale_file = batch_dir / "旧文件.txt"
+        stale_file.write_text("stale\n", encoding="utf-8")
+        app = App(
+            str(work / "data"),
+            trash_dir=str(trash_dir),
+            import_readme=False,
+            trash_auto_clean=True,
+            trash_clean_interval=5,
+        )
+        try:
+            app.start_trash_clean_loop()
+            deadline = time.time() + 12
+            cleaned = False
+            while time.time() < deadline:
+                if not stale_file.exists():
+                    cleaned = True
+                    break
+                time.sleep(0.5)
+            check("自动清空回收站周期任务生效", cleaned)
+        finally:
+            app.store.close()
+    except Exception as exc:
+        check("回收站自动清空测试执行", False, exc)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def run_export_picker_fallback_test(failures):
     """系统目录选择器缺失时应返回可回退标记，并支持直接指定目标目录。"""
     def check(name, condition, detail=""):
@@ -389,6 +430,8 @@ def run_fuzz_config_test(failures):
         "SERACH_METHOD = 'FUZZ'\n"
         "WATCH_SCAN_INTERVAL_SECONDS = 7\n"
         "TEMP_CLEAN_INTERVAL_SECONDS = 45\n"
+        "TRASH_AUTO_CLEAN_ENABLED = True\n"
+        "TRASH_AUTO_CLEAN_INTERVAL_SECONDS = 45\n"
         "IMPORT_README_ON_FIRST_SETUP = False\n",
         encoding="utf-8",
     )
@@ -441,6 +484,11 @@ def run_fuzz_config_test(failures):
             "临时清理间隔从 config.py 读取",
             info.get("temp_clean_interval") == 45,
             info.get("temp_clean_interval"),
+        )
+        check(
+            "回收站自动清空配置从 config.py 读取",
+            info.get("trash_auto_clean") is True and info.get("trash_clean_interval") == 45,
+            (info.get("trash_auto_clean"), info.get("trash_clean_interval")),
         )
         status, result = request(
             base, "GET", "/api/search?q=" + urllib.parse.quote("建设方案") + "&limit=50"
@@ -665,6 +713,13 @@ def make_png(width=2, height=2):
     )
 
 
+def png_size(blob):
+    """从 PNG IHDR 块读取 (宽, 高)；非 PNG 返回 None。"""
+    if len(blob) < 24 or blob[:8] != b"\x89PNG\r\n\x1a\n" or blob[12:16] != b"IHDR":
+        return None
+    return struct.unpack(">II", blob[16:24])
+
+
 def main():
     work = Path(tempfile.mkdtemp(prefix="docspirit-test-"))
     data_dir = work / "data"
@@ -785,11 +840,46 @@ def main():
             "浏览器端预览依赖已随项目分发",
             all((ROOT / rel).is_file() and (ROOT / rel).stat().st_size > 1000 for rel in vendor_files),
         )
+        icon_files = sorted(glob.glob(str(ROOT / "web" / "icons" / "*.png")))
+        icon_sizes = [png_size(Path(p).read_bytes()) for p in icon_files]
+        check(
+            "格式图标已生成为 64x64 并随项目分发",
+            len(icon_files) == 18 and all(size == (64, 64) for size in icon_sizes),
+            (len(icon_files), icon_sizes),
+        )
+        status, icon_headers, icon_bytes = request_raw(base, "/icons/docx.png")
+        check(
+            "格式图标可通过静态服务访问",
+            status == 200 and icon_headers.get("Content-Type") == "image/png"
+            and png_size(icon_bytes) == (64, 64),
+            (status, icon_headers.get("Content-Type")),
+        )
+        status, dir_headers, dir_bytes = request_raw(base, "/icons/dir.png")
+        check(
+            "文件夹图标可通过静态服务访问",
+            status == 200 and dir_headers.get("Content-Type") == "image/png"
+            and png_size(dir_bytes) == (64, 64),
+            (status, dir_headers.get("Content-Type")),
+        )
         status, css = request(base, "GET", "/style.css")
         check("独立 style.css 可访问", status == 200 and b"--accent" in css and b"scrollbar-width:none" in css)
         check(
             "搜索高亮使用独立强调色",
             b"--mark-bg" in css and b"background:var(--mark-bg)" in css,
+        )
+        check(
+            "文档列表与搜索结果接入格式图标",
+            b"function docIconUrl" in js and b"DOC_ICON_FILES" in js
+            and b"function createDocIcon" in js
+            and b"createDocIcon(result)" in js
+            and b"row.append(icon, name, path" in js
+            and b"doc-icon-image" in js and b".doc-icon-image" in css
+            and b".result-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto" in css,
+        )
+        check(
+            "文件夹图标已接入前端",
+            b"function setFolderIcon" in js and b"'/icons/dir.png'" in js
+            and b".upload-item-icon.doc-icon-image" in css,
         )
         check(
             "批量选择托盘与目录锁定样式已接入",
@@ -842,6 +932,16 @@ def main():
             b"function fmtRelativeTime" in js and b"updated_at" in js
             and b"doc-meta-size" in js and b"doc-meta-time" in js
             and b"doc-size-value" in js and b"doc-time-value" in js,
+        )
+        check(
+            "回收站界面与导入提示已接入前端",
+            b"function openTrashView" in js and b"/api/trash" in js
+            and b"function emptyTrash" in js and b"/api/trash/empty" in js
+            and b"function reimportTrashFile" in js and b"/api/trash/import" in js
+            and "重新导入".encode("utf-8") in js
+            and b"trashBtn" in js and b"trash-row" in js
+            and "移动到回收站".encode("utf-8") in js
+            and b".trash-row" in css and b".trash-hint-bar" in css,
         )
         check(
             "页面状态轮询间隔由后端配置控制",
@@ -928,6 +1028,11 @@ def main():
             "状态接口返回临时清理间隔",
             info.get("temp_clean_interval") == 300,
             info.get("temp_clean_interval"),
+        )
+        check(
+            "状态接口返回回收站自动清空配置（默认关闭）",
+            info.get("trash_auto_clean") is False and info.get("trash_clean_interval") == 7 * 24 * 3600,
+            (info.get("trash_auto_clean"), info.get("trash_clean_interval")),
         )
 
         # ---------------------------------------------------- 层级
@@ -2045,9 +2150,20 @@ def main():
             tasks,
         )
         initial_task = tasks["tasks"][0]["id"]
-        status, _ = request(base, "POST", "/api/tasks/ignore", {"task_ids": [initial_task]})
+        status, initial_ignored = request(
+            base, "POST", "/api/tasks/ignore", {"task_ids": [initial_task]}
+        )
+        check(
+            "忽略任务后源文件移入回收站",
+            status == 200
+            and initial_ignored.get("ignored") == 1
+            and initial_ignored.get("moved") == 1
+            and not (existing_watch / "existing.txt").exists(),
+            initial_ignored,
+        )
         status, tasks = request(base, "GET", "/api/tasks")
         check("清理 include_existing 产生的初始任务", status == 200 and tasks["tasks"] == [], tasks)
+        request(base, "POST", "/api/trash/empty", {})
 
         new_file = watch_dir / "sub" / "new.txt"
         new_file.write_text("new watch content\n", encoding="utf-8")
@@ -2102,7 +2218,7 @@ def main():
         check("任务层级已保存", tasks["tasks"][0]["node_id"] == project_id)
 
         trash_dir = work / "trash"
-        trash_dir.mkdir()
+        trash_dir.mkdir(exist_ok=True)
         status, job_info = request(
             base, "POST", "/api/tasks/import",
             {"task_ids": [task_id], "node_id": project_id, "preserve_structure": True},
@@ -2170,17 +2286,101 @@ def main():
             (copies, repeat_job),
         )
 
+        # ---------------------------------------------------- 回收站
+        status, trash_info = request(base, "GET", "/api/trash")
+        trash_files = trash_info.get("files", []) if isinstance(trash_info, dict) else []
+        check(
+            "回收站查看历史导入文件",
+            status == 200
+            and trash_info.get("count") == 2
+            and trash_info.get("total_size") == sum(item["size"] for item in trash_files)
+            and all(item["path"].endswith("sub/new.txt") for item in trash_files)
+            and all(item.get("batch") for item in trash_files)
+            and all(item.get("imported_at", 0) > 0 for item in trash_files)
+            and trash_files[0]["imported_at"] >= trash_files[1]["imported_at"],
+            trash_info,
+        )
+        status, emptied = request(base, "POST", "/api/trash/empty", {})
+        check(
+            "手动清空回收站",
+            status == 200
+            and emptied.get("removed_files") == 2
+            and emptied.get("freed_bytes") == trash_info.get("total_size")
+            and not any(trash_dir.rglob("*")),
+            emptied,
+        )
+        status, trash_after = request(base, "GET", "/api/trash")
+        check(
+            "清空后回收站为空",
+            status == 200 and trash_after.get("count") == 0 and trash_after.get("files") == [],
+            trash_after,
+        )
+
         second_file = watch_dir / "ignored.txt"
         second_file.write_text("ignore me\n", encoding="utf-8")
+        ignore_mtime = 1609459300.25
+        os.utime(second_file, (ignore_mtime, ignore_mtime))
         status, scanned = request(base, "POST", "/api/watch/%d/scan" % watch_id, {})
         check("再次扫描发现新文件", status == 200 and scanned.get("created") == 1, scanned)
         status, tasks = request(base, "GET", "/api/tasks")
         ignored_id = tasks["tasks"][0]["id"]
         status, ignored = request(base, "POST", "/api/tasks/ignore", {"task_ids": [ignored_id]})
-        check("忽略任务", status == 200 and ignored.get("ignored") == 1, ignored)
+        check(
+            "忽略任务",
+            status == 200 and ignored.get("ignored") == 1 and ignored.get("moved") == 1,
+            ignored,
+        )
         status, tasks = request(base, "GET", "/api/tasks")
         check("忽略后不再出现在活动任务", tasks["tasks"] == [])
-        check("忽略任务不删除源文件", second_file.exists())
+        check("忽略任务后源文件移入回收站", not second_file.exists())
+        status, trash_info = request(base, "GET", "/api/trash")
+        ignored_trash = next(
+            (item for item in trash_info.get("files", []) if item["name"] == "ignored.txt"),
+            None,
+        )
+        check(
+            "回收站可见被忽略的文件",
+            status == 200
+            and trash_info.get("count") == 1
+            and ignored_trash is not None
+            and ignored_trash["path"].endswith("ignored.txt"),
+            trash_info,
+        )
+        if ignored_trash:
+            status, reimported = request(
+                base, "POST", "/api/trash/import",
+                {"path": ignored_trash["path"], "node_id": project_id},
+            )
+            reimport_doc = reimported.get("doc", {}) if isinstance(reimported, dict) else {}
+            check(
+                "从回收站重新导入文件",
+                status == 200
+                and reimport_doc.get("name") == "ignored.txt"
+                and reimport_doc.get("node_id") == project_id,
+                reimported,
+            )
+            status, project_tree = request(base, "GET", "/api/tree?parent_id=%d" % project_id)
+            reimport_item = next(
+                (item for item in project_tree.get("docs", []) if item["name"] == "ignored.txt"),
+                None,
+            )
+            check(
+                "重新导入后文档保留源文件更新时间",
+                reimport_item is not None
+                and abs(reimport_item.get("updated_at", 0) - ignore_mtime) < 1e-3,
+                reimport_item,
+            )
+            status, trash_after = request(base, "GET", "/api/trash")
+            check(
+                "重新导入后文件移出回收站",
+                status == 200 and trash_after.get("count") == 0
+                and not any(trash_dir.rglob("*")),
+                trash_after,
+            )
+        status, invalid = request(
+            base, "POST", "/api/trash/import", {"path": "../outside.txt"}
+        )
+        check("从回收站导入拒绝越界路径", status == 400, invalid)
         status, watched = request(base, "GET", "/api/watch")
         check(
             "所有监控目录待处理数为 0",
@@ -2303,6 +2503,7 @@ def main():
     run_readme_import_test(failures)
     run_export_picker_fallback_test(failures)
     run_temp_cleanup_test(failures)
+    run_trash_auto_clean_test(failures)
     run_fuzz_config_test(failures)
 
     print()

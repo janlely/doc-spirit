@@ -4,6 +4,7 @@
 import hashlib
 import io
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -1185,6 +1186,149 @@ class Store:
                 return candidate
             counter += 1
 
+    # ------------------------------------------------------------ 回收站
+    @staticmethod
+    def _parse_trash_batch_time(batch):
+        """从批次目录名（YYYYmmdd-HHMMSS-uuid）解析导入时间；无法解析返回 None。"""
+        match = re.match(r"^(\d{8})-(\d{6})-", batch or "")
+        if not match:
+            return None
+        try:
+            parsed = time.strptime(
+                "%s-%s" % (match.group(1), match.group(2)), "%Y%m%d-%H%M%S"
+            )
+        except ValueError:
+            return None
+        return time.mktime(parsed)
+
+    def list_trash(self):
+        """列出回收站里历史导入的源文件，按导入时间倒序。"""
+        files = []
+        total_size = 0
+        if os.path.isdir(self.trash_dir):
+            with self._trash_lock:
+                for entry in os.scandir(self.trash_dir):
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            batch = entry.name
+                            imported_at = self._parse_trash_batch_time(batch)
+                            for dirpath, _dirnames, filenames in os.walk(entry.path):
+                                for name in filenames:
+                                    full = os.path.join(dirpath, name)
+                                    try:
+                                        stat = os.stat(full)
+                                    except OSError:
+                                        continue
+                                    rel = os.path.relpath(full, self.trash_dir)
+                                    files.append({
+                                        "path": rel.replace(os.sep, "/"),
+                                        "name": name,
+                                        "size": stat.st_size,
+                                        "mtime": stat.st_mtime,
+                                        "batch": batch,
+                                        "imported_at": imported_at or stat.st_mtime,
+                                    })
+                                    total_size += stat.st_size
+                        elif entry.is_file(follow_symlinks=False):
+                            stat = entry.stat(follow_symlinks=False)
+                            files.append({
+                                "path": entry.name,
+                                "name": entry.name,
+                                "size": stat.st_size,
+                                "mtime": stat.st_mtime,
+                                "batch": None,
+                                "imported_at": stat.st_mtime,
+                            })
+                            total_size += stat.st_size
+                    except OSError:
+                        continue
+        files.sort(key=lambda item: (item["imported_at"], item["path"]), reverse=True)
+        return {
+            "trash_dir": self.trash_dir,
+            "count": len(files),
+            "total_size": total_size,
+            "files": files,
+        }
+
+    def empty_trash(self):
+        """清空回收站，返回删除的文件数与释放的字节数。"""
+        removed_files = 0
+        freed_bytes = 0
+        errors = []
+        if not os.path.isdir(self.trash_dir):
+            return {"removed_files": 0, "freed_bytes": 0, "errors": []}
+        with self._trash_lock:
+            for entry in os.scandir(self.trash_dir):
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        for dirpath, _dirnames, filenames in os.walk(entry.path):
+                            for name in filenames:
+                                try:
+                                    freed_bytes += os.stat(
+                                        os.path.join(dirpath, name)
+                                    ).st_size
+                                    removed_files += 1
+                                except OSError:
+                                    continue
+                        shutil.rmtree(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        removed_files += 1
+                        freed_bytes += entry.stat(follow_symlinks=False).st_size
+                        os.remove(entry.path)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    errors.append("%s: %s" % (entry.name, exc))
+        return {
+            "removed_files": removed_files,
+            "freed_bytes": freed_bytes,
+            "errors": errors,
+        }
+
+    def _resolve_trash_file(self, rel_path):
+        """把回收站内的相对路径解析为绝对路径，拒绝越界和符号链接。"""
+        rel = str(rel_path or "").replace("\\", "/").strip()
+        if not rel or rel.startswith("/") or "\x00" in rel:
+            raise ValueError("回收站文件路径无效")
+        parts = [part for part in rel.split("/") if part not in ("", ".")]
+        if not parts or any(part == ".." for part in parts):
+            raise ValueError("回收站文件路径无效")
+        root = os.path.realpath(self.trash_dir)
+        candidate = os.path.realpath(os.path.join(root, *parts))
+        if not candidate.startswith(root + os.sep):
+            raise ValueError("回收站文件路径越界")
+        if os.path.islink(candidate) or not os.path.isfile(candidate):
+            raise ValueError("回收站文件不存在")
+        return candidate
+
+    def _prune_trash_parents_locked(self, path):
+        root = os.path.realpath(self.trash_dir)
+        parent = os.path.dirname(os.path.realpath(path))
+        while parent != root and parent.startswith(root + os.sep):
+            try:
+                os.rmdir(parent)
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+
+    def import_trash_file(self, rel_path, node_id, provider, key, doc_name=None):
+        """从回收站重新导入文件为文档；成功后把该文件移出回收站。"""
+        path = self._resolve_trash_file(rel_path)
+        name = self._clean_doc_name(doc_name or os.path.basename(path))
+        stat = os.stat(path)
+        with open(path, "rb") as handle:
+            doc = self.import_upload(
+                handle, name, node_id, "", provider, key,
+                expected_size=stat.st_size, updated_at=stat.st_mtime,
+            )
+        with self._trash_lock:
+            try:
+                os.remove(path)
+                self._prune_trash_parents_locked(path)
+            except OSError:
+                pass
+        return doc
+
     # ------------------------------------------------------------ 搜索支持
     @staticmethod
     def _scope_sql(scope_node_id, alias="d"):
@@ -1609,16 +1753,42 @@ class Store:
         return {"id": task_id, "node_id": node_id}
 
     def ignore_tasks(self, task_ids):
+        now = time.time()
         count = 0
+        rows = []
         with self.lock, self.conn:
             for task_id in task_ids:
+                row = self.conn.execute(
+                    "SELECT f.*, w.path AS watch_path FROM watch_files f "
+                    "LEFT JOIN watch_dirs w ON w.id=f.watch_id WHERE f.id=?",
+                    (task_id,),
+                ).fetchone()
+                if not row:
+                    continue
                 cursor = self.conn.execute(
                     "UPDATE watch_files SET state='ignored', error=NULL, updated_at=? "
                     "WHERE id=? AND state IN ('pending','failed','changed','missing')",
-                    (time.time(), task_id),
+                    (now, task_id),
                 )
-                count += cursor.rowcount
-        return count
+                if cursor.rowcount:
+                    count += cursor.rowcount
+                    rows.append(dict(row))
+        moved = 0
+        errors = []
+        if rows:
+            trash_batch = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+            for task in rows:
+                source_path = task.get("source_path")
+                if not source_path or not os.path.isfile(source_path):
+                    continue
+                try:
+                    destination = self._trash_destination_for_task(task, trash_batch)
+                    self._move_source_to_trash(source_path, destination)
+                    moved += 1
+                except Exception as exc:
+                    label = task.get("import_name") or task.get("name") or task.get("id")
+                    errors.append("%s: %s" % (label, exc))
+        return {"ignored": count, "moved": moved, "errors": errors}
 
     def import_tasks(self, task_ids, base_node_id, preserve_structure, provider, key, progress=None):
         with self.lock:
