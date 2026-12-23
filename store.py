@@ -746,13 +746,14 @@ class Store:
                 )
         return rows
 
-    def _insert_doc_locked(self, name, node_id, size, vault_name):
+    def _insert_doc_locked(self, name, node_id, size, vault_name, updated_at=None):
         ext = os.path.splitext(name)[1].lower()
         now = time.time()
+        updated = now if updated_at is None else updated_at
         cursor = self.conn.execute(
             "INSERT INTO docs(node_id, name, ext, size, created_at, updated_at, vault_name) "
             "VALUES(?, ?, ?, ?, ?, ?, ?)",
-            (node_id, name, ext, size, now, now, vault_name),
+            (node_id, name, ext, size, now, updated, vault_name),
         )
         doc_id = cursor.lastrowid
         self._insert_fts_locked(doc_id, name)
@@ -938,7 +939,8 @@ class Store:
         }
 
     # ------------------------------------------------------------ 导入 / 上传
-    def import_upload(self, reader, name, node_id, rel_path, provider, key, expected_size=None):
+    def import_upload(self, reader, name, node_id, rel_path, provider, key, expected_size=None,
+                      updated_at=None):
         dirs, name = self.parse_relative_path(rel_path, name)
         if not is_document_name(name, self._document_extension_set):
             ext = os.path.splitext(name)[1].lower()
@@ -963,7 +965,9 @@ class Store:
             try:
                 vault_name, size = self._store_plain_image(reader, ext, expected_size)
                 with self.lock, self.conn:
-                    doc_id, ext = self._insert_doc_locked(name, parent_id, size, vault_name)
+                    doc_id, ext = self._insert_doc_locked(
+                        name, parent_id, size, vault_name, updated_at=updated_at
+                    )
             except Exception:
                 if "vault_name" in locals():
                     self._remove_vault_file(vault_name)
@@ -979,7 +983,9 @@ class Store:
                     raise ValueError("加密校验失败")
                 size = info["size"]
                 with self.lock, self.conn:
-                    doc_id, ext = self._insert_doc_locked(name, parent_id, size, vault_name)
+                    doc_id, ext = self._insert_doc_locked(
+                        name, parent_id, size, vault_name, updated_at=updated_at
+                    )
             except Exception:
                 self._remove_vault_file(vault_name)
                 raise
@@ -1081,8 +1087,10 @@ class Store:
                 raise ValueError("目标层级不存在")
         ext = os.path.splitext(name)[1].lower()
         is_plain_image = ext in IMAGE_EXTENSIONS
+        source_stat = os.stat(source_path)
+        source_mtime = source_stat.st_mtime
         if is_plain_image:
-            before = os.stat(source_path)
+            before = source_stat
             try:
                 vault_name, size = self._store_plain_image(source_path, ext)
                 after = os.stat(source_path)
@@ -1105,7 +1113,9 @@ class Store:
                 raise
         try:
             with self.lock, self.conn:
-                doc_id, ext = self._insert_doc_locked(name, node_id, size, vault_name)
+                doc_id, ext = self._insert_doc_locked(
+                    name, node_id, size, vault_name, updated_at=source_mtime
+                )
             try:
                 trash_path = self._move_source_to_trash(source_path, trash_destination)
             except Exception as exc:

@@ -76,10 +76,16 @@ def request_raw(base, path, timeout=30):
         return exc.code, exc.headers, exc.read()
 
 
-def upload(base, node_id, name, data, rel_path=""):
-    query = urllib.parse.urlencode(
-        {"node_id": str(node_id or 0), "name": name, "rel_path": rel_path, "size": str(len(data))}
-    )
+def upload(base, node_id, name, data, rel_path="", mtime=None):
+    params = {
+        "node_id": str(node_id or 0),
+        "name": name,
+        "rel_path": rel_path,
+        "size": str(len(data)),
+    }
+    if mtime is not None:
+        params["mtime"] = str(mtime)
+    query = urllib.parse.urlencode(params)
     req = urllib.request.Request(
         base + "/api/upload?" + query,
         data=data,
@@ -190,6 +196,12 @@ def run_readme_import_test(failures):
                     "导入的 README.md 内容与项目文件一致",
                     content == expected,
                     (len(content), len(expected)),
+                )
+                readme_mtime = (ROOT / "README.md").stat().st_mtime
+                check(
+                    "首次导入 README.md 保留源文件更新时间",
+                    abs(readme_docs[0].get("updated_at", 0) - readme_mtime) < 1e-3,
+                    (readme_docs[0].get("updated_at"), readme_mtime),
                 )
             else:
                 check("导入的 README.md 内容与项目文件一致", False, "README 未导入")
@@ -784,6 +796,25 @@ def main():
             b".batch-tray" in css and b".folder-row.batch-locked" in css,
         )
         check(
+            "文档列表支持按时间升降序且文件夹在前",
+            b"docSortControl" in js
+            and b"sortDocsByTime" in js
+            and b"time_desc" in js
+            and b"time_asc" in js
+            and b"for (const node of nodes) list.appendChild(folderRow(node));" in js
+            and b".sort-control" in css,
+        )
+        check(
+            "文档大小与更新时间使用图标和差异化样式",
+            b"doc-meta-icon" in js
+            and b"doc-size-value" in js
+            and b"doc-time-value" in js
+            and b".doc-size-value" in css
+            and b".doc-time-value" in css
+            and b"--meta-size" in css
+            and b"--meta-time" in css,
+        )
+        check(
             "新建文档与 Markdown 预览已接入前端",
             b"function openNewDocDialog" in js and b"markdown" in js
             and b".markdown-body" in css,
@@ -809,7 +840,8 @@ def main():
         check(
             "文档列表显示大小和相对更新时间",
             b"function fmtRelativeTime" in js and b"updated_at" in js
-            and "大小 ".encode("utf-8") in js and "更新于 ".encode("utf-8") in js,
+            and b"doc-meta-size" in js and b"doc-meta-time" in js
+            and b"doc-size-value" in js and b"doc-time-value" in js,
         )
         check(
             "页面状态轮询间隔由后端配置控制",
@@ -2019,6 +2051,8 @@ def main():
 
         new_file = watch_dir / "sub" / "new.txt"
         new_file.write_text("new watch content\n", encoding="utf-8")
+        watch_mtime = 1609459200.5
+        os.utime(new_file, (watch_mtime, watch_mtime))
         # 这些无关文件不应出现在扫描结果/任务里。
         (watch_dir / "not_doc.xyz").write_bytes(b"not a document")
         (watch_dir / "old.docx.tmp").write_bytes(b"temp")
@@ -2099,6 +2133,15 @@ def main():
         if sub_nodes:
             status, tree = request(base, "GET", "/api/tree?parent_id=%d" % sub_nodes[0])
             check("导入使用重命名后的文件名", any(item["name"] == "renamed-new.txt" for item in tree["docs"]))
+            imported_doc = next(
+                (item for item in tree["docs"] if item["name"] == "renamed-new.txt"), None
+            )
+            check(
+                "监控导入保留源文件更新时间",
+                imported_doc is not None
+                and abs(imported_doc.get("updated_at", 0) - watch_mtime) < 1e-3,
+                imported_doc,
+            )
 
         # 同一相对路径再次导入时，必须进入新的唯一批次目录，不能覆盖已有回收文件。
         new_file.write_text("second watch content\n", encoding="utf-8")
@@ -2196,6 +2239,37 @@ def main():
         check("解锁后状态", info["locked"] is False and info["initialized"] is True)
         status, result = search("财务报告")
         check("解锁后搜索恢复", status == 200 and len(result["results"]) >= 1)
+
+        # ---------------------------------------------------- 导入保留源文件更新时间
+        source_mtime = 1609459200.25
+        status, mtime_upload = upload(
+            base, 0, "保留源更新时间.txt", b"source file mtime\n", mtime=source_mtime
+        )
+        check(
+            "上传接受源文件更新时间参数",
+            status == 200 and mtime_upload.get("doc", {}).get("name") == "保留源更新时间.txt",
+            mtime_upload,
+        )
+        status, root_tree = request(base, "GET", "/api/tree?parent_id=0")
+        mtime_doc = next(
+            (item for item in root_tree.get("docs", []) if item["name"] == "保留源更新时间.txt"),
+            None,
+        )
+        check(
+            "上传导入保留源文件更新时间",
+            mtime_doc is not None
+            and abs(mtime_doc.get("updated_at", 0) - source_mtime) < 1e-3
+            and mtime_doc.get("created_at", 0) > source_mtime,
+            mtime_doc,
+        )
+        status, invalid_mtime = upload(
+            base, 0, "非法更新时间.txt", b"invalid mtime\n", mtime="not-a-number"
+        )
+        check("上传拒绝非法的更新时间参数", status == 400, invalid_mtime)
+        status, negative_mtime = upload(
+            base, 0, "负更新时间.txt", b"negative mtime\n", mtime=-1
+        )
+        check("上传拒绝非正数的更新时间参数", status == 400, negative_mtime)
 
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
         check(

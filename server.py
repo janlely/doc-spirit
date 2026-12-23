@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
@@ -365,9 +366,11 @@ class App:
         try:
             with open(path, "rb") as handle:
                 data = handle.read()
+                source_mtime = os.fstat(handle.fileno()).st_mtime
             if data:
                 self.store.import_upload(
-                    io.BytesIO(data), "README.md", 0, "", self.provider, key
+                    io.BytesIO(data), "README.md", 0, "", self.provider, key,
+                    updated_at=source_mtime,
                 )
         except Exception as exc:
             _log_auth.warning("无法导入 README.md：%s", exc)
@@ -585,13 +588,14 @@ class App:
         self.touch()
         return doc
 
-    def upload_doc(self, reader, name, node_id, rel_path, expected_size):
+    def upload_doc(self, reader, name, node_id, rel_path, expected_size, updated_at=None):
         key = self._current_key()
         with self.state_lock:
             self.active_uploads += 1
         try:
             doc = self.store.import_upload(
-                reader, name, node_id, rel_path, self.provider, key, expected_size
+                reader, name, node_id, rel_path, self.provider, key, expected_size,
+                updated_at=updated_at,
             )
         except Exception as exc:
             _log_doc.warning("上传文档失败：%s（%s 字节）：%s", name, expected_size, exc)
@@ -2199,8 +2203,17 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError("文件大小与声明不一致")
                 except ValueError:
                     raise ApiError("size 参数无效")
+            mtime_param = (query.get("mtime") or [""])[0]
+            source_mtime = None
+            if mtime_param:
+                try:
+                    source_mtime = float(mtime_param)
+                except ValueError:
+                    raise ApiError("mtime 参数无效")
+                if not math.isfinite(source_mtime) or source_mtime <= 0:
+                    raise ApiError("mtime 参数无效")
             reader = BoundedReader(self.rfile, length)
-            doc = app.upload_doc(reader, name, node_id or None, rel_path, length)
+            doc = app.upload_doc(reader, name, node_id or None, rel_path, length, source_mtime)
             self._json(200, {"ok": True, "doc": doc})
             return
 

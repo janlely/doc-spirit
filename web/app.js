@@ -24,7 +24,18 @@ const IGNORED_UPLOAD_SUFFIXES = [
   '.tmp', '.temp', '.bak', '.swp', '.swo', '.lock',
   '.crdownload', '.part', '.partial', '.download',
 ];
+const DOC_SORT_STORAGE_KEY = 'docSpirit.docSort';
+
+function loadDocSort() {
+  try {
+    const saved = localStorage.getItem(DOC_SORT_STORAGE_KEY);
+    if (saved === 'time_asc' || saved === 'time_desc') return saved;
+  } catch (err) { /* 忽略本地存储不可用 */ }
+  return 'time_desc';
+}
+
 const state = {
+  docSort: loadDocSort(),
   node: 0,
   path: [],
   mode: 'browse',
@@ -847,6 +858,9 @@ function renderBrowseToolbar(data) {
   if (hasItems) {
     tb.appendChild(toolbarButton('批量操作', 'ghost', enterBatchMode));
   }
+  if ((data.docs || []).length) {
+    tb.appendChild(docSortControl());
+  }
   const spacer = document.createElement('span');
   spacer.className = 'spacer';
   tb.appendChild(spacer);
@@ -1534,6 +1548,61 @@ async function batchDelete() {
   reportBatchResult('删除', deleted, failures);
 }
 
+function setDocSort(value) {
+  state.docSort = value === 'time_asc' ? 'time_asc' : 'time_desc';
+  try {
+    localStorage.setItem(DOC_SORT_STORAGE_KEY, state.docSort);
+  } catch (err) { /* 忽略本地存储不可用 */ }
+  renderDocs(state.browseNodes, state.browseDocs);
+}
+
+function docSortControl() {
+  const wrap = document.createElement('label');
+  wrap.className = 'sort-control';
+  wrap.title = '文档按更新时间升序或降序排列；文件夹始终排在最前';
+  const icon = document.createElement('span');
+  icon.className = 'sort-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = '⇅';
+  const select = document.createElement('select');
+  select.id = 'docSortSelect';
+  select.className = 'sort-select';
+  select.setAttribute('aria-label', '文档排序方式');
+  for (const [value, label] of [
+    ['time_desc', '更新时间：新 → 旧'],
+    ['time_asc', '更新时间：旧 → 新'],
+  ]) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    if (value === state.docSort) option.selected = true;
+    select.appendChild(option);
+  }
+  select.addEventListener('change', () => setDocSort(select.value));
+  wrap.append(icon, select);
+  return wrap;
+}
+
+function sortDocsByTime(docs) {
+  const direction = state.docSort === 'time_asc' ? 1 : -1;
+  return docs.slice().sort((a, b) => {
+    const ta = Number(a.updated_at || a.created_at || 0);
+    const tb = Number(b.updated_at || b.created_at || 0);
+    if (ta !== tb) return (ta - tb) * direction;
+    return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN') * direction;
+  });
+}
+
+function metaIcon(kind) {
+  const span = document.createElement('span');
+  span.className = 'doc-meta-icon doc-meta-icon-' + kind;
+  span.setAttribute('aria-hidden', 'true');
+  span.innerHTML = kind === 'size'
+    ? '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M2 9.5h12"/><circle cx="11" cy="11.3" r=".9" fill="currentColor" stroke="none"/><path d="M4.5 11.3H8"/></svg>'
+    : '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>';
+  return span;
+}
+
 function renderDocs(nodes, docs) {
   state.browseNodes = nodes;
   state.browseDocs = docs;
@@ -1548,8 +1617,9 @@ function renderDocs(nodes, docs) {
     list.appendChild(empty);
     return;
   }
+  // 文件夹始终排在最前，文档按所选时间方向排序。
   for (const node of nodes) list.appendChild(folderRow(node));
-  for (const doc of docs) list.appendChild(docRow(doc));
+  for (const doc of sortDocsByTime(docs)) list.appendChild(docRow(doc));
 }
 
 function addBatchCheck(row, type, item, pathIds, location) {
@@ -1722,8 +1792,21 @@ function docRow(doc) {
   const meta = document.createElement('div');
   meta.className = 'doc-meta';
   const updatedAt = doc.updated_at || doc.created_at;
-  meta.textContent = '大小 ' + fmtSize(doc.size) + ' · 更新于 ' + fmtRelativeTime(updatedAt);
-  meta.title = '文件大小：' + fmtSize(doc.size) + '\n最近更新：' + fmtTime(updatedAt);
+  const sizeItem = document.createElement('span');
+  sizeItem.className = 'doc-meta-item doc-meta-size';
+  sizeItem.title = '文件大小：' + fmtSize(doc.size);
+  const sizeValue = document.createElement('span');
+  sizeValue.className = 'doc-meta-value doc-size-value';
+  sizeValue.textContent = fmtSize(doc.size) || '—';
+  sizeItem.append(metaIcon('size'), sizeValue);
+  const timeItem = document.createElement('span');
+  timeItem.className = 'doc-meta-item doc-meta-time';
+  timeItem.title = '最近更新：' + fmtTime(updatedAt);
+  const timeValue = document.createElement('span');
+  timeValue.className = 'doc-meta-value doc-time-value';
+  timeValue.textContent = fmtRelativeTime(updatedAt) || '—';
+  timeItem.append(metaIcon('time'), timeValue);
+  meta.append(sizeItem, timeItem);
   main.append(name, meta);
   const actions = document.createElement('div');
   actions.className = 'row-actions';
@@ -3385,6 +3468,9 @@ function uploadOne(item, nodeId, relPath, onProgress) {
       rel_path: relPath || '',
       size: String(item.file.size),
     });
+    if (item.file.lastModified && item.file.lastModified > 0) {
+      params.set('mtime', String(item.file.lastModified / 1000));
+    }
     const xhr = new XMLHttpRequest();
     state.upload.xhr = xhr;
     xhr.open('POST', '/api/upload?' + params.toString());
